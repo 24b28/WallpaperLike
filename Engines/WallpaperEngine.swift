@@ -2,6 +2,21 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 
+/// Rendering engine type for a display's wallpaper.
+public enum WallpaperKind: String, Codable, CaseIterable, Sendable {
+    case video
+    case metalShader
+    case web
+
+    public var displayName: String {
+        switch self {
+        case .video: return "Video"
+        case .metalShader: return "Metal"
+        case .web: return "Web"
+        }
+    }
+}
+
 /// How wallpaper media scales to fill a display's bounds.
 public enum WallpaperFillMode: String, Codable, CaseIterable, Sendable {
     case fill
@@ -27,6 +42,13 @@ public struct WallpaperRenderConfiguration: Equatable, Sendable {
     public var useNativeRetinaScale: Bool
     public var backingScaleFactor: CGFloat
 
+    // Phase 2 optional parameters (defaulted for full Phase 1 compatibility).
+    public var targetFPS: Float
+    public var metalRenderScale: CGFloat
+    public var enableMouseTracking: Bool
+    public var screenFrame: CGRect
+    public var videoPostProcessURL: URL?
+
     public init(
         mediaURL: URL,
         fillMode: WallpaperFillMode = .fill,
@@ -34,7 +56,12 @@ public struct WallpaperRenderConfiguration: Equatable, Sendable {
         isMuted: Bool = true,
         volume: Float = 0.0,
         useNativeRetinaScale: Bool = false,
-        backingScaleFactor: CGFloat = 2.0
+        backingScaleFactor: CGFloat = 2.0,
+        targetFPS: Float = 30.0,
+        metalRenderScale: CGFloat = 0.75,
+        enableMouseTracking: Bool = false,
+        screenFrame: CGRect = .zero,
+        videoPostProcessURL: URL? = nil
     ) {
         self.mediaURL = mediaURL
         self.fillMode = fillMode
@@ -43,6 +70,11 @@ public struct WallpaperRenderConfiguration: Equatable, Sendable {
         self.volume = volume
         self.useNativeRetinaScale = useNativeRetinaScale
         self.backingScaleFactor = backingScaleFactor
+        self.targetFPS = targetFPS
+        self.metalRenderScale = metalRenderScale
+        self.enableMouseTracking = enableMouseTracking
+        self.screenFrame = screenFrame
+        self.videoPostProcessURL = videoPostProcessURL
     }
 }
 

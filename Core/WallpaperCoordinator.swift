@@ -14,6 +14,8 @@ public final class WallpaperCoordinator: ObservableObject {
     @Published public private(set) var powerState: PowerStateSnapshot = PowerStateSnapshot()
     @Published public private(set) var thermalLevel: ThermalThrottleLevel = .nominal
     @Published public private(set) var lastError: String?
+    @Published public private(set) var isTranscoding: Bool = false
+    @Published public private(set) var transcodeStatus: String?
 
     private final class DisplaySession {
         let displayID: CGDirectDisplayID
@@ -123,6 +125,53 @@ public final class WallpaperCoordinator: ObservableObject {
         }
     }
 
+    public func setWebURLString(_ urlString: String?, for displayID: CGDirectDisplayID) {
+        updateDisplayConfig(for: displayID) { displayConfig in
+            displayConfig.webURLString = urlString
+        }
+    }
+
+    /// Runs a one-time hardware VideoToolbox HEVC ingest transcode matched to `displayID` and switches to the output.
+    public func transcodeCurrentVideoToHEVC(
+        for displayID: CGDirectDisplayID,
+        targetFPS: Int = 30,
+        stripAudio: Bool = true
+    ) {
+        guard !isTranscoding,
+              let sourceURL = config.displayConfig(for: displayID).mediaURL else {
+            return
+        }
+        let display = displays.first(where: { $0.id == displayID })
+        let scale = display?.backingScaleFactor ?? 1.0
+        let maxW = Int((display?.frame.width ?? 1920) * min(scale, 1.5))
+        let maxH = Int((display?.frame.height ?? 1080) * min(scale, 1.5))
+
+        isTranscoding = true
+        transcodeStatus = "Transcoding \(sourceURL.lastPathComponent) to HEVC \(targetFPS)fps…"
+        lastError = nil
+
+        let options = HEVCTranscodeOptions(
+            maxWidth: maxW,
+            maxHeight: maxH,
+            targetFPS: targetFPS,
+            stripAudio: stripAudio
+        )
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let outputURL = try await HEVCIngestTranscoder.transcode(sourceURL: sourceURL, options: options)
+                self.isTranscoding = false
+                self.transcodeStatus = "Optimized: \(outputURL.lastPathComponent)"
+                self.setWallpaperURL(outputURL, for: displayID)
+            } catch {
+                self.isTranscoding = false
+                self.transcodeStatus = nil
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
     public func updateDisplayConfig(
         for displayID: CGDirectDisplayID,
         _ mutate: (inout DisplayWallpaperConfig) -> Void
@@ -198,7 +247,7 @@ public final class WallpaperCoordinator: ObservableObject {
                 )
                 sessions[displayID] = session
                 displayStates[displayID] = session.stateMachine.state
-                if displayConfig.mediaURL != nil {
+                if displayConfig.hasActiveSource {
                     startOrReloadEngine(for: displayID)
                 }
             }
@@ -222,8 +271,16 @@ public final class WallpaperCoordinator: ObservableObject {
             window?.setDimmingOpacity(current.dimmingOpacity)
         }
 
-        if current.mediaPath != previous.mediaPath {
-            if current.mediaURL == nil {
+        let needsEngineReload = current.kind != previous.kind
+            || current.mediaPath != previous.mediaPath
+            || current.webURLString != previous.webURLString
+            || current.targetFPS != previous.targetFPS
+            || current.metalRenderScale != previous.metalRenderScale
+            || current.enableMouseTracking != previous.enableMouseTracking
+            || current.metalVideoPostProcessPath != previous.metalVideoPostProcessPath
+
+        if needsEngineReload {
+            if !current.hasActiveSource {
                 tearDownEngineAndClearSnapshot(for: displayID)
             } else {
                 startOrReloadEngine(for: displayID)
@@ -287,14 +344,14 @@ public final class WallpaperCoordinator: ObservableObject {
             if session.engine != nil {
                 let rate = effectiveRate(for: displayID)
                 session.engine?.resume(atRate: rate)
-            } else if config.displayConfig(for: displayID).mediaURL != nil {
+            } else if config.displayConfig(for: displayID).hasActiveSource {
                 startOrReloadEngine(for: displayID)
             }
 
         case .recreateEngineAndPlay:
             session.extendedPauseTask?.cancel()
             session.extendedPauseTask = nil
-            if config.displayConfig(for: displayID).mediaURL != nil {
+            if config.displayConfig(for: displayID).hasActiveSource {
                 startOrReloadEngine(for: displayID)
             } else {
                 windowManager.window(for: displayID)?.clearSnapshot()
@@ -369,7 +426,22 @@ public final class WallpaperCoordinator: ObservableObject {
               let window = windowManager.window(for: displayID) else { return }
 
         let displayConfig = config.displayConfig(for: displayID)
-        guard let mediaURL = displayConfig.mediaURL else {
+        let resolvedURL: URL?
+        let engine: any WallpaperEngine
+
+        switch displayConfig.kind {
+        case .video:
+            resolvedURL = displayConfig.mediaURL
+            engine = VideoWallpaperEngine()
+        case .metalShader:
+            resolvedURL = displayConfig.mediaURL ?? ShaderTemplates.builtInStarterURL
+            engine = MetalShaderEngine()
+        case .web:
+            resolvedURL = displayConfig.webURL
+            engine = WebWallpaperEngine()
+        }
+
+        guard let mediaURL = resolvedURL else {
             tearDownEngineAndClearSnapshot(for: displayID)
             return
         }
@@ -377,9 +449,11 @@ public final class WallpaperCoordinator: ObservableObject {
         session.startTask?.cancel()
         session.engine?.teardown()
         session.engine = nil
-        session.activeMediaPath = mediaURL.path
+        session.activeMediaPath = mediaURL.absoluteString
 
-        let backingScale = displays.first(where: { $0.id == displayID })?.backingScaleFactor ?? 2.0
+        let displayInfo = displays.first(where: { $0.id == displayID })
+        let backingScale = displayInfo?.backingScaleFactor ?? 2.0
+        let screenFrame = displayInfo?.frame ?? window.frame
         let rate = max(0.1, effectiveRate(for: displayID))
         let renderConfig = WallpaperRenderConfiguration(
             mediaURL: mediaURL,
@@ -388,10 +462,14 @@ public final class WallpaperCoordinator: ObservableObject {
             isMuted: displayConfig.isMuted,
             volume: displayConfig.volume,
             useNativeRetinaScale: displayConfig.useNativeRetinaScale,
-            backingScaleFactor: backingScale
+            backingScaleFactor: backingScale,
+            targetFPS: displayConfig.targetFPS,
+            metalRenderScale: CGFloat(displayConfig.metalRenderScale),
+            enableMouseTracking: displayConfig.enableMouseTracking,
+            screenFrame: screenFrame,
+            videoPostProcessURL: displayConfig.metalVideoPostProcessURL
         )
 
-        let engine = VideoWallpaperEngine()
         session.engine = engine
 
         session.startTask = Task { @MainActor [weak self, weak session] in

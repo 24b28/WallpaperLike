@@ -19,35 +19,103 @@ public enum SecondaryDisplayPolicy: String, Codable, CaseIterable, Sendable {
 
 /// Per-display wallpaper settings persisted in JSON.
 public struct DisplayWallpaperConfig: Codable, Equatable, Sendable {
+    public var kind: WallpaperKind
     public var mediaPath: String?
+    public var webURLString: String?
     public var fillMode: WallpaperFillMode
     public var playbackRate: Float
     public var isMuted: Bool
     public var volume: Float
     public var dimmingOpacity: Double
     public var useNativeRetinaScale: Bool
+    /// Target frame rate for Metal and Web engines (default 30 fps).
+    public var targetFPS: Float
+    /// Metal `CAMetalLayer.contentsScale` multiplier when Retina scale is off (0.5x–1.0x default).
+    public var metalRenderScale: Double
+    /// Enables passive global mouse tracking for Metal shaders.
+    public var enableMouseTracking: Bool
+    /// Optional local video file path for zero-copy Metal post-processing.
+    public var metalVideoPostProcessPath: String?
 
     public init(
+        kind: WallpaperKind = .video,
         mediaPath: String? = nil,
+        webURLString: String? = nil,
         fillMode: WallpaperFillMode = .fill,
         playbackRate: Float = 1.0,
         isMuted: Bool = true,
         volume: Float = 0.0,
         dimmingOpacity: Double = 0.0,
-        useNativeRetinaScale: Bool = false
+        useNativeRetinaScale: Bool = false,
+        targetFPS: Float = 30.0,
+        metalRenderScale: Double = 0.75,
+        enableMouseTracking: Bool = false,
+        metalVideoPostProcessPath: String? = nil
     ) {
+        self.kind = kind
         self.mediaPath = mediaPath
+        self.webURLString = webURLString
         self.fillMode = fillMode
         self.playbackRate = playbackRate
         self.isMuted = isMuted
         self.volume = volume
         self.dimmingOpacity = dimmingOpacity
         self.useNativeRetinaScale = useNativeRetinaScale
+        self.targetFPS = targetFPS
+        self.metalRenderScale = metalRenderScale
+        self.enableMouseTracking = enableMouseTracking
+        self.metalVideoPostProcessPath = metalVideoPostProcessPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = DisplayWallpaperConfig.default
+        self.kind = try container.decodeIfPresent(WallpaperKind.self, forKey: .kind) ?? defaults.kind
+        self.mediaPath = try container.decodeIfPresent(String.self, forKey: .mediaPath)
+        self.webURLString = try container.decodeIfPresent(String.self, forKey: .webURLString)
+        self.fillMode = try container.decodeIfPresent(WallpaperFillMode.self, forKey: .fillMode) ?? defaults.fillMode
+        self.playbackRate = try container.decodeIfPresent(Float.self, forKey: .playbackRate) ?? defaults.playbackRate
+        self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? defaults.isMuted
+        self.volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? defaults.volume
+        self.dimmingOpacity = try container.decodeIfPresent(Double.self, forKey: .dimmingOpacity) ?? defaults.dimmingOpacity
+        self.useNativeRetinaScale = try container.decodeIfPresent(Bool.self, forKey: .useNativeRetinaScale) ?? defaults.useNativeRetinaScale
+        self.targetFPS = try container.decodeIfPresent(Float.self, forKey: .targetFPS) ?? defaults.targetFPS
+        self.metalRenderScale = try container.decodeIfPresent(Double.self, forKey: .metalRenderScale) ?? defaults.metalRenderScale
+        self.enableMouseTracking = try container.decodeIfPresent(Bool.self, forKey: .enableMouseTracking) ?? defaults.enableMouseTracking
+        self.metalVideoPostProcessPath = try container.decodeIfPresent(String.self, forKey: .metalVideoPostProcessPath)
     }
 
     public var mediaURL: URL? {
         guard let mediaPath, !mediaPath.isEmpty else { return nil }
         return URL(fileURLWithPath: mediaPath)
+    }
+
+    public var webURL: URL? {
+        guard let webURLString, !webURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        if webURLString.hasPrefix("/") {
+            return URL(fileURLWithPath: webURLString)
+        }
+        return URL(string: webURLString)
+    }
+
+    public var metalVideoPostProcessURL: URL? {
+        guard let metalVideoPostProcessPath, !metalVideoPostProcessPath.isEmpty else { return nil }
+        return URL(fileURLWithPath: metalVideoPostProcessPath)
+    }
+
+    /// Returns true if this display has a configured source ready to run for its selected `kind`.
+    public var hasActiveSource: Bool {
+        switch kind {
+        case .video:
+            return mediaURL != nil
+        case .metalShader:
+            // Built-in starter Aurora shader works even without a custom .metal file.
+            return true
+        case .web:
+            return webURL != nil
+        }
     }
 
     public static let `default` = DisplayWallpaperConfig()

@@ -19,8 +19,12 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreImage"),
+                .linkedFramework("CoreVideo"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("WebKit"),
                 .linkedFramework("AppKit")
             ]
         ),

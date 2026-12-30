@@ -2,17 +2,23 @@
 
 A native, ultra-low-overhead live wallpaper engine for macOS (Sonoma 14.0+), built in Swift for Apple Silicon with minimal `WindowServer` compositing overhead and long uptime.
 
-## Features (Phase 1)
+## Features
 
+### Phase 1 — Core App & Hardware Video Engine
 - **Menu-Bar-Only Agent (`LSUIElement = YES`)** — Runs quietly in the menu bar with no Dock icon and optional Launch at Login (`SMAppService.mainApp`).
-- **Multi-Monitor Desktop Window Layer** — One borderless, strictly opaque `NSWindow` per connected `NSScreen` keyed by `CGDirectDisplayID`, pinned at `CGWindowLevelForKey(.desktopWindow)` (with a live `+ 1` debug stacking toggle) and resilient to display hot-plug, disconnect, and resolution changes.
+- **Multi-Monitor Desktop Window Layer** — One borderless, strictly opaque `NSWindow` per connected `NSScreen` keyed by `CGDirectDisplayID`, pinned at `CGWindowLevelForKey(.desktopWindow)` (with a live `+ 1` stacking toggle) and resilient to display hot-plug, disconnect, and resolution changes.
 - **Hardware-Decoded Gapless Video Loop** — `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` using modern async `AVAsset` loading APIs, `contentsScale = 1.0` default (optional Retina scale), and disabled audio `AVPlayerItemTrack`s when muted so the audio decoder stays idle.
-- **Extended-Pause Snapshot & Teardown** — Explicit per-display lifecycle state machine (`playing` → `paused` → `snapshotted` → `playing`). After 45 seconds of continuous pause, captures the current frame to a static `CGImage` layer and releases `AVQueuePlayer`/`AVPlayerLooper` decode buffers until the desktop becomes visible again.
+- **Extended-Pause Snapshot & Teardown** — Explicit per-display lifecycle state machine (`playing` → `paused` → `snapshotted` → `playing`). After 45 seconds of continuous pause, captures the current frame to a static `CGImage` layer and releases decode/GPU/WebKit resources until the desktop becomes visible again.
 - **Smart Pause Policies**
   - **Coverage-based occlusion (`>= 95%`)** — Uses `CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)` (no Screen Recording permission required) with exact 2D sweep-line union coverage for overlapping/tiled opaque normal-layer windows, plus fullscreen Space detection.
   - **Event-driven + coalesced checks** — Triggered on Space/app switches with a low-frequency `.utility` QoS fallback timer (`1.5s` leeway).
   - **Power & thermal awareness** — Pauses on display sleep and battery (configurable), immediately freezes to a static snapshot on Low Power Mode or `.serious`/`.critical` thermal states, and scales playback rate on `.fair` thermal state or secondary displays.
-- **Per-Display Controls & JSON Persistence** — Per-display video picker (`.mp4`/`.mov`), fill mode (`Fill` / `Fit` / `Stretch`), playback rate, mute/volume, optional dimming overlay (removed from the layer tree at 0% to keep compositing opaque), background-QoS thumbnails (`ImageIO` / `AVAssetImageGenerator`), persisted to `~/Library/Application Support/WallpaperLike/config.json`.
+- **Per-Display Controls & JSON Persistence** — Per-display engine picker (`Video` / `Metal` / `Web`), fill mode (`Fill` / `Fit` / `Stretch`), playback rate, mute/volume, optional dimming overlay (removed from the layer tree at 0% to keep compositing opaque), background-QoS thumbnails (`ImageIO` / `AVAssetImageGenerator`), persisted to `~/Library/Application Support/WallpaperLike/config.json`.
+
+### Phase 2 — Metal Shaders, HEVC Ingest & Web Wallpapers
+- **Metal Shader Engine (`CAMetalLayer`)** — `.bgra8Unorm`, `maximumDrawableCount = 2`, configurable `0.5x–1.0x` render scale, macOS 14 `CADisplayLink` with `preferredFrameRateRange` (24/30/60 fps) that truly pauses (`isPaused = true`), `autoreleasepool`-wrapped full-screen draws with `.dontCare` load actions, built-in `half`-precision Aurora MSL template + custom `.metal` loader, optional passive global cursor tracking, and optional zero-copy video post-processing (`AVPlayerItemVideoOutput` + `CVMetalTextureCache` with periodic flushes).
+- **HEVC Ingest Transcoder** — One-click hardware VideoToolbox `AVAssetReader` / `AVAssetWriter` transcoder converting heavy 4K60 sources to display-matched HEVC at 30 fps (optionally stripping audio).
+- **`WKWebView` Engine** — Injects `requestAnimationFrame` FPS throttling (default 30 fps) and `document.hidden` / `visibilitychange` mirroring, shares a single `WKWebView` when multiple displays load the same URL, and snapshots + tears down WebKit on extended pause to reclaim helper-process memory.
 
 ## Requirements
 
@@ -60,18 +66,21 @@ open build/WallpaperLike.app
 │       ├── PowerMonitor.swift       # Display sleep, IOKit AC/battery, Low Power Mode
 │       └── ThermalMonitor.swift
 ├── Engines/
-│   ├── WallpaperEngine.swift        # Engine protocol (Phase 1 Video; Phase 2 Metal & WebKit)
-│   └── Video/
-│       ├── VideoWallpaperEngine.swift
-│       └── ThumbnailGenerator.swift
+│   ├── WallpaperEngine.swift        # Common engine protocol (Video, Metal, WebKit)
+│   ├── Video/
+│   │   ├── VideoWallpaperEngine.swift
+│   │   └── ThumbnailGenerator.swift
+│   ├── Metal/
+│   │   ├── ShaderTemplates.swift    # Built-in half-precision Aurora MSL template
+│   │   ├── MetalVideoTextureBridge.swift
+│   │   ├── MetalShaderEngine.swift
+│   │   └── HEVCIngestTranscoder.swift
+│   └── Web/
+│       ├── WebWallpaperScripts.swift
+│       └── WebWallpaperEngine.swift
 └── Tests/
     ├── AppConfigTests.swift
     ├── OcclusionGeometryTests.swift
-    └── PlaybackStateMachineTests.swift
+    ├── PlaybackStateMachineTests.swift
+    └── Phase2EnginesTests.swift
 ```
-
-## Roadmap (Phase 2)
-
-- **Metal Shader Engine (`CAMetalLayer`)** — `CADisplayLink` frame pacing (24–30 fps default), `half`-precision MSL templates, passive global cursor tracking, and zero-copy `CVMetalTextureCache` video post-processing.
-- **HEVC Ingest Transcoder** — One-time `VideoToolbox` / `AVAssetExportSession` helper for converting heavy AV1/VP9/4K60 sources to display-matched HEVC.
-- **`WKWebView` Engine** — `requestAnimationFrame` fps throttling shim, `document.hidden` mirroring, and snapshot teardown on extended pause.
