@@ -64,8 +64,8 @@ public final class VideoWallpaperEngine: WallpaperEngine {
         templateItem.preferredForwardBufferDuration = 2.0
 
         let queuePlayer = AVQueuePlayer()
-        queuePlayer.actionAtItemEnd = .none
-        queuePlayer.automaticallyWaitsToMinimizeStalling = false
+        // AVPlayerLooper requires `.advance` so each looped copy transitions seamlessly to the next.
+        queuePlayer.actionAtItemEnd = .advance
         queuePlayer.preventsDisplaySleepDuringVideoPlayback = false
         queuePlayer.isMuted = configuration.isMuted
         queuePlayer.volume = configuration.isMuted ? 0.0 : configuration.volume
@@ -74,6 +74,7 @@ public final class VideoWallpaperEngine: WallpaperEngine {
 
         let layer = AVPlayerLayer(player: queuePlayer)
         layer.frame = hostLayer.bounds
+        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer.isOpaque = true
         layer.backgroundColor = CGColor.black
         layer.videoGravity = Self.videoGravity(for: configuration.fillMode)
@@ -88,7 +89,8 @@ public final class VideoWallpaperEngine: WallpaperEngine {
         self.looper = playerLooper
         self.playerLayer = layer
 
-        // Keep audio tracks disabled on every looped item copy whenever muted.
+        // Keep audio tracks disabled on every looped item copy whenever muted, and ensure
+        // playback starts reliably as soon as the first looped item is readyToPlay.
         applyAudioTrackState(to: queuePlayer)
         currentItemObservation = queuePlayer.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor [weak self] in
@@ -98,7 +100,10 @@ public final class VideoWallpaperEngine: WallpaperEngine {
             }
         }
 
-        queuePlayer.playImmediately(atRate: targetRate)
+        queuePlayer.play()
+        if targetRate != 1.0 {
+            queuePlayer.rate = targetRate
+        }
     }
 
     public func pause() {
@@ -200,6 +205,9 @@ public final class VideoWallpaperEngine: WallpaperEngine {
             Task { @MainActor [weak self] in
                 guard let self, let player = self.player else { return }
                 self.applyAudioTrackState(to: player)
+                if !self.isPaused && player.rate == 0 {
+                    player.playImmediately(atRate: self.targetRate)
+                }
             }
         }
     }

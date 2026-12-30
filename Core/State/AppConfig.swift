@@ -75,7 +75,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         pauseOnLowPowerMode: Bool = true,
         secondaryDisplayPolicy: SecondaryDisplayPolicy = .fullSpeed,
         extendedPauseSnapshotDelaySeconds: TimeInterval = 45.0,
-        useDesktopWindowLevelPlusOne: Bool = false,
+        useDesktopWindowLevelPlusOne: Bool = true,
         displays: [String: DisplayWallpaperConfig] = [:]
     ) {
         self.isGloballyPaused = isGloballyPaused

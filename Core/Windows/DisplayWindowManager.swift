@@ -120,14 +120,14 @@ public final class DisplayWindowManager {
 
             if let existing = windows[id] {
                 existing.updateGeometry(for: screen)
-                existing.orderBack(nil)
+                existing.orderFrontRegardless()
             } else {
                 let window = DesktopWallpaperWindow(
                     screen: screen,
                     displayID: id,
                     usePlusOneLevelOffset: usePlusOneLevelOffset
                 )
-                window.orderBack(nil)
+                window.orderFrontRegardless()
                 windows[id] = window
                 addedIDs.insert(id)
             }

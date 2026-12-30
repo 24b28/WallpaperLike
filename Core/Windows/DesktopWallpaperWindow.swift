@@ -58,16 +58,19 @@ public final class DesktopWallpaperWindow: NSWindow {
         animationBehavior = .none
 
         let rootView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        rootView.wantsLayer = true
         let rootLayer = CALayer()
         rootLayer.isOpaque = true
         rootLayer.backgroundColor = CGColor.black
         rootLayer.frame = rootView.bounds
+        // Set `layer` before `wantsLayer = true` to create a proper AppKit layer-hosting view.
         rootView.layer = rootLayer
+        rootView.wantsLayer = true
         contentView = rootView
 
         engineHostLayer.frame = rootLayer.bounds
+        engineHostLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         snapshotLayer.frame = rootLayer.bounds
+        snapshotLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
 
         rootLayer.addSublayer(engineHostLayer)
         rootLayer.addSublayer(snapshotLayer)
@@ -81,6 +84,7 @@ public final class DesktopWallpaperWindow: NSWindow {
     public func applyDesktopWindowLevel(usePlusOneOffset: Bool) {
         let baseLevel = Int(CGWindowLevelForKey(.desktopWindow))
         level = NSWindow.Level(rawValue: baseLevel + (usePlusOneOffset ? 1 : 0))
+        orderFrontRegardless()
     }
 
     /// Updates window geometry when display resolution or arrangement changes.
