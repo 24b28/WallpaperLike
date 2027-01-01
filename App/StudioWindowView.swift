@@ -318,6 +318,18 @@ struct StudioWindowView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
+
+                if displayConfig.kind == .scene,
+                   let unsupported = coordinator.sceneUnsupportedFeatures[display.id],
+                   !unsupported.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text("Skipped scene features: \(unsupported.joined(separator: ", "))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             // Playback & Visuals Card
@@ -342,6 +354,63 @@ struct StudioWindowView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(width: 200)
+                    }
+                    Divider().opacity(0.3)
+                    playbackRateRow(for: display, config: displayConfig)
+
+                case .scene:
+                    SettingsRow("Fill Mode") {
+                        Picker("Fill Mode", selection: Binding(
+                            get: { displayConfig.fillMode },
+                            set: { newValue in
+                                coordinator.updateDisplayConfig(for: display.id) { $0.fillMode = newValue }
+                            }
+                        )) {
+                            ForEach(WallpaperFillMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 200)
+                    }
+                    Divider().opacity(0.3)
+                    SettingsRow("Target Frame Rate") {
+                        fpsPicker(for: display, config: displayConfig)
+                    }
+                    if !displayConfig.useNativeRetinaScale {
+                        Divider().opacity(0.3)
+                        SettingsRow(
+                            "Scene Render Scale",
+                            subtitle: String(format: "%.2fx resolution", displayConfig.metalRenderScale)
+                        ) {
+                            Slider(
+                                value: Binding(
+                                    get: { displayConfig.metalRenderScale },
+                                    set: { val in
+                                        coordinator.updateDisplayConfig(for: display.id) { $0.metalRenderScale = val }
+                                    }
+                                ),
+                                in: 0.5...1.0,
+                                step: 0.05
+                            )
+                            .frame(width: 180)
+                        }
+                    }
+                    Divider().opacity(0.3)
+                    SettingsRow(
+                        "Passive Cursor Parallax",
+                        subtitle: "Smooth depth parallax following cursor without blocking clicks"
+                    ) {
+                        Toggle("", isOn: Binding(
+                            get: { displayConfig.enableMouseTracking },
+                            set: { val in
+                                coordinator.updateDisplayConfig(for: display.id) { $0.enableMouseTracking = val }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
                     }
                     Divider().opacity(0.3)
                     playbackRateRow(for: display, config: displayConfig)
@@ -498,6 +567,18 @@ struct StudioWindowView: View {
                     }
                 }
 
+            case .scene:
+                VStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundStyle(.primary)
+                    Text(displayConfig.mediaURL?.lastPathComponent ?? "Built-in Alpine Dusk (2.5D Parallax Scene)")
+                        .font(.callout.weight(.medium))
+                    Text("Supports Workshop folders, scene.pkg, and .wlscene")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
             case .metalShader:
                 VStack(spacing: 6) {
                     Image(systemName: "sparkles")
@@ -570,6 +651,31 @@ struct StudioWindowView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else if let name = displayConfig.mediaURL?.lastPathComponent {
+                    Text(name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+        case .scene:
+            HStack(spacing: 8) {
+                Button("Open Scene / Workshop Folder…") {
+                    pickScene(for: display.id)
+                }
+                .buttonStyle(.borderedProminent)
+
+                if displayConfig.mediaURL != nil {
+                    Button("Use Built-in Scene") {
+                        coordinator.setWallpaperURL(nil, for: display.id)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                if let name = displayConfig.mediaURL?.lastPathComponent {
                     Text(name)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -947,6 +1053,17 @@ struct StudioWindowView: View {
         panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            coordinator.setWallpaperURL(url, for: displayID)
+        }
+    }
+
+    private func pickScene(for displayID: CGDirectDisplayID) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Scene Folder, scene.pkg, project.json, or .wlscene"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
         if panel.runModal() == .OK, let url = panel.url {
             coordinator.setWallpaperURL(url, for: displayID)
         }

@@ -5,12 +5,14 @@ import QuartzCore
 /// Rendering engine type for a display's wallpaper.
 public enum WallpaperKind: String, Codable, CaseIterable, Sendable {
     case video
+    case scene
     case metalShader
     case web
 
     public var displayName: String {
         switch self {
         case .video: return "Video"
+        case .scene: return "Scene"
         case .metalShader: return "Metal"
         case .web: return "Web"
         }

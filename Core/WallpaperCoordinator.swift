@@ -14,6 +14,7 @@ public final class WallpaperCoordinator: ObservableObject {
     @Published public private(set) var powerState: PowerStateSnapshot = PowerStateSnapshot()
     @Published public private(set) var thermalLevel: ThermalThrottleLevel = .nominal
     @Published public private(set) var lastError: String?
+    @Published public private(set) var sceneUnsupportedFeatures: [CGDirectDisplayID: [String]] = [:]
     @Published public private(set) var isTranscoding: Bool = false
     @Published public private(set) var transcodeStatus: String?
 
@@ -433,6 +434,9 @@ public final class WallpaperCoordinator: ObservableObject {
         case .video:
             resolvedURL = displayConfig.mediaURL
             engine = VideoWallpaperEngine()
+        case .scene:
+            resolvedURL = displayConfig.mediaURL ?? SceneTemplates.builtInDemoURL
+            engine = MetalSceneEngine()
         case .metalShader:
             resolvedURL = displayConfig.mediaURL ?? ShaderTemplates.builtInStarterURL
             engine = MetalShaderEngine()
@@ -481,6 +485,11 @@ public final class WallpaperCoordinator: ObservableObject {
                     return
                 }
                 self.lastError = nil
+                if let sceneEngine = engine as? MetalSceneEngine {
+                    self.sceneUnsupportedFeatures[displayID] = sceneEngine.unsupportedFeatures
+                } else {
+                    self.sceneUnsupportedFeatures[displayID] = []
+                }
                 window.clearSnapshot()
 
                 // Honor any pause state that became active while the asset was loading.

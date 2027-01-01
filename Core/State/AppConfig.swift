@@ -110,6 +110,9 @@ public struct DisplayWallpaperConfig: Codable, Equatable, Sendable {
         switch kind {
         case .video:
             return mediaURL != nil
+        case .scene:
+            // Built-in Alpine Dusk scene works even without an external .pkg/.wlscene file.
+            return true
         case .metalShader:
             // Built-in starter Aurora shader works even without a custom .metal file.
             return true
