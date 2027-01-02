@@ -14,33 +14,40 @@ public enum SceneShaders {
     #include <metal_stdlib>
     using namespace metal;
 
+    struct WaterWaveSlot {
+        float4 params;          // speed, amp, freq, dir
+        float2 maskUVScale;
+        float2 padding;
+    };
+
+    struct FlowShakeSlot {
+        float4 params;          // speed, strength, boundsMin, boundsMax
+        float2 flowUVScale;
+        float directionMode;    // 0 = center, 1 = one-way (0..1 blink), 2 = negative
+        float active;
+    };
+
     struct LayerUniforms {
         float2 centerNDC;       // Layer center in NDC [-1, 1]
         float2 halfSizeNDC;     // Layer half-extents in NDC
         float2 parallaxOffset;  // Parallax + camera shake shift in NDC
         float2 uvOffset;        // Spritesheet frame UV origin (0,0 for full texture)
         float2 uvScale;         // Spritesheet / valid-content UV size
-        float2 waterMaskUVScale;
-        float2 water2MaskUVScale;
-        float2 shakeFlowUVScale;
+        float2 opacityMaskUVScale;
+        float2 swayMaskUVScale;
+        float2 waterFlowUVScale;
         float2 rippleMaskUVScale;
         float rotation;         // Radians
         float alpha;            // Base opacity
         float time;             // fmod-wrapped elapsed seconds
-        float waterSpeed;
-        float waterAmp;
-        float waterFreq;
-        float waterDir;
-        float water2Speed;
-        float water2Amp;
-        float water2Freq;
-        float water2Dir;
+        float opacityAlpha;     // Multiplied with opacityMask.r when hasOpacityMask > 0.5
+        float hasOpacityMask;
+        float waterFlowSpeed;
+        float waterFlowStrength;
+        float hasWaterFlow;
         float rippleSpeed;
         float rippleStrength;
         float rippleScale;
-        float shakeSpeed;
-        float shakeStrength;    // g_Amp (applied as shakeStrength * shakeStrength)
-        float hasShakeFlowMap;  // 1.0 when RG flow map bound at texture(3)
         float swaySpeed;
         float swayAmp;
         float swayFreq;
@@ -64,11 +71,19 @@ public enum SceneShaders {
         float vignetteStrength;
         float padding1;
         float2 padding2;
+        WaterWaveSlot water[5];
+        FlowShakeSlot shake[3];
     };
 
     struct LayerVertexOut {
         float4 position [[position]];
-        float2 uv;
+        float2 uv;      // Texture atlas UV (same as maskUV for standard quads)
+        float2 maskUV;  // Assembled layer-space UV [0, 1] used for painted effect masks
+    };
+
+    struct PuppetMeshVertexIn {
+        float2 position; // Normalized local [-1, 1] relative to layer half-size
+        float2 uv;       // Texture atlas UV [0, 1]
     };
 
     // Two-triangle quad generated from vertex_id [0..5] (zero vertex buffer needed).
@@ -101,6 +116,26 @@ public enum SceneShaders {
         LayerVertexOut out;
         out.position = float4(u.centerNDC + rotated + u.parallaxOffset, 0.0f, 1.0f);
         out.uv = uvs[vid];
+        out.maskUV = uvs[vid];
+        return out;
+    }
+
+    // Indexed 2D triangle mesh vertex shader for Wallpaper Engine `.mdl` Puppet Warp layers.
+    vertex LayerVertexOut scenePuppetVertex(
+        uint vid [[vertex_id]],
+        constant LayerUniforms& u [[buffer(0)]],
+        const device PuppetMeshVertexIn* vertices [[buffer(1)]]
+    ) {
+        PuppetMeshVertexIn v = vertices[vid];
+        float2 local = v.position * u.halfSizeNDC;
+        float c = cos(u.rotation);
+        float s = sin(u.rotation);
+        float2 rotated = float2(local.x * c - local.y * s, local.x * s + local.y * c);
+
+        LayerVertexOut out;
+        out.position = float4(u.centerNDC + rotated + u.parallaxOffset, 0.0f, 1.0f);
+        out.uv = v.uv;
+        out.maskUV = float2(v.position.x * 0.5f + 0.5f, 0.5f - v.position.y * 0.5f);
         return out;
     }
 
@@ -132,21 +167,54 @@ public enum SceneShaders {
         return v;
     }
 
+    inline float2 applyWaterWave(float2 baseUV, float t, WaterWaveSlot w, texture2d<half> maskTex, sampler s) {
+        if (w.params.y <= 1e-5f) { return float2(0.0f); }
+        float mask = float(maskTex.sample(s, baseUV * w.maskUVScale).r);
+        if (mask <= 0.002f) { return float2(0.0f); }
+        float2 dir = float2(sin(w.params.w), -cos(w.params.w));
+        float2 perp = float2(dir.y, -dir.x);
+        float dist = t * w.params.x + dot(baseUV, dir) * w.params.z;
+        return sin(dist) * perp * w.params.y * mask;
+    }
+
+    inline float2 applyFlowShake(float2 baseUV, float t, FlowShakeSlot sh, texture2d<half> flowTex, sampler s) {
+        if (sh.active <= 0.5f || sh.params.y <= 1e-5f) { return float2(0.0f); }
+        float2 flowRG = float2(flowTex.sample(s, baseUV * sh.flowUVScale).rg);
+        float2 flowMask = (flowRG - float2(0.498f, 0.498f)) * 2.0f;
+        float raw = sin(sh.params.x * t) * 0.5f + 0.5f;
+        float bMin = sh.params.z;
+        float bMax = max(sh.params.w, bMin + 1e-4f);
+        float offset = clamp((raw - bMin) / (bMax - bMin), 0.0f, 1.0f);
+        if (sh.directionMode < 0.5f) {
+            offset = offset * 2.0f - 1.0f;
+        } else if (sh.directionMode > 1.5f) {
+            offset = offset - 1.0f;
+        }
+        return offset * (sh.params.y * sh.params.y) * flowMask;
+    }
+
     fragment half4 sceneLayerFragment(
         LayerVertexOut in [[stage_in]],
         constant LayerUniforms& u [[buffer(0)]],
         texture2d<half> tex [[texture(0)]],
-        texture2d<half> waterMaskTex [[texture(1)]],
-        texture2d<half> water2MaskTex [[texture(2)]],
-        texture2d<half> shakeFlowTex [[texture(3)]],
-        texture2d<half> swayMaskTex [[texture(4)]],
-        texture2d<half> rippleMaskTex [[texture(5)]]
+        texture2d<half> waterMask0 [[texture(1)]],
+        texture2d<half> waterMask1 [[texture(2)]],
+        texture2d<half> waterMask2 [[texture(3)]],
+        texture2d<half> waterMask3 [[texture(4)]],
+        texture2d<half> waterMask4 [[texture(5)]],
+        texture2d<half> shakeFlow0 [[texture(6)]],
+        texture2d<half> shakeFlow1 [[texture(7)]],
+        texture2d<half> shakeFlow2 [[texture(8)]],
+        texture2d<half> opacityMaskTex [[texture(9)]],
+        texture2d<half> swayMaskTex [[texture(10)]],
+        texture2d<half> waterFlowTex [[texture(11)]],
+        texture2d<half> rippleMaskTex [[texture(12)]]
     ) {
         constexpr sampler wrapSampler(coord::normalized, address::repeat, filter::linear);
         constexpr sampler clampSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 
-        float2 baseUV = in.uv;
-        float2 uv = baseUV;
+        float2 baseUV = in.maskUV;
+        float2 uv = in.uv;
         float t = fmod(u.time, 3600.0f);
         bool usesScroll = (abs(u.scrollX) > 1e-5f || abs(u.scrollY) > 1e-5f);
 
@@ -155,27 +223,17 @@ public enum SceneShaders {
             uv.y = fract(uv.y + t * u.scrollY);
         }
 
-        // Exact waterwaves pass 1: rotateVec2(vec2(0, -1), dir) = (sin(dir), -cos(dir)), masked by padded mask UV
-        if (u.waterAmp > 1e-5f) {
-            float mask = float(waterMaskTex.sample(clampSampler, baseUV * u.waterMaskUVScale).r);
-            if (mask > 0.002f) {
-                float2 dir = float2(sin(u.waterDir), -cos(u.waterDir));
-                float2 perp = float2(dir.y, -dir.x);
-                float dist = t * u.waterSpeed + dot(baseUV, dir) * u.waterFreq;
-                uv += sin(dist) * perp * u.waterAmp * mask;
-            }
-        }
+        // Up to 5 simultaneous masked waterwaves effects per layer
+        uv += applyWaterWave(baseUV, t, u.water[0], waterMask0, clampSampler);
+        uv += applyWaterWave(baseUV, t, u.water[1], waterMask1, clampSampler);
+        uv += applyWaterWave(baseUV, t, u.water[2], waterMask2, clampSampler);
+        uv += applyWaterWave(baseUV, t, u.water[3], waterMask3, clampSampler);
+        uv += applyWaterWave(baseUV, t, u.water[4], waterMask4, clampSampler);
 
-        // Exact waterwaves pass 2 (e.g. dual-masked skirt & ribbon layers)
-        if (u.water2Amp > 1e-5f) {
-            float mask2 = float(water2MaskTex.sample(clampSampler, baseUV * u.water2MaskUVScale).r);
-            if (mask2 > 0.002f) {
-                float2 dir2 = float2(sin(u.water2Dir), -cos(u.water2Dir));
-                float2 perp2 = float2(dir2.y, -dir2.x);
-                float dist2 = t * u.water2Speed + dot(baseUV, dir2) * u.water2Freq;
-                uv += sin(dist2) * perp2 * u.water2Amp * mask2;
-            }
-        }
+        // Up to 3 simultaneous directional RG flow-map shake/breathing/blinking effects
+        uv += applyFlowShake(baseUV, t, u.shake[0], shakeFlow0, clampSampler);
+        uv += applyFlowShake(baseUV, t, u.shake[1], shakeFlow1, clampSampler);
+        uv += applyFlowShake(baseUV, t, u.shake[2], shakeFlow2, clampSampler);
 
         // Subtle dual-octave waterripple refraction (effects/waterripple)
         if (u.rippleStrength > 1e-5f) {
@@ -189,19 +247,13 @@ public enum SceneShaders {
             }
         }
 
-        // Exact directional RG flow-map shake/breathing (neutral 0.498 = zero movement)
-        if (u.shakeStrength > 1e-5f && u.hasShakeFlowMap > 0.5f) {
-            float2 flowRG = float2(shakeFlowTex.sample(clampSampler, baseUV * u.shakeFlowUVScale).rg);
-            float2 flowMask = (flowRG - float2(0.498f, 0.498f)) * 2.0f;
-            float offset = sin(u.shakeSpeed * t);
-            uv += offset * (u.shakeStrength * u.shakeStrength) * flowMask;
-        }
-
+        // Masked foliage/grass sway with padded mask UV
         if (u.swayAmp > 1e-5f) {
-            float mask = float(swayMaskTex.sample(clampSampler, baseUV).r);
+            float mask = float(swayMaskTex.sample(clampSampler, baseUV * u.swayMaskUVScale).r);
             if (mask > 0.002f) {
-                float swayX = sin(baseUV.y * u.swayFreq + t * u.swaySpeed + baseUV.x * 2.0f) * u.swayAmp * mask;
-                uv.x += swayX;
+                float swayX = sin(baseUV.y * u.swayFreq + t * u.swaySpeed + baseUV.x * 3.0f) * u.swayAmp * mask;
+                float swayY = cos(baseUV.x * (u.swayFreq * 0.7f) + t * (u.swaySpeed * 0.8f)) * (u.swayAmp * 0.35f) * mask;
+                uv += float2(swayX, swayY);
             }
         }
 
@@ -209,9 +261,22 @@ public enum SceneShaders {
         float2 clampedLocal = usesScroll ? fract(uv) : clamp(uv, 0.0f, 1.0f);
         float2 finalUV = u.uvOffset + clampedLocal * u.uvScale;
 
-        half4 sampleColor = usesScroll
-            ? tex.sample(wrapSampler, finalUV)
-            : tex.sample(clampSampler, clamp(finalUV, 0.0f, 1.0f));
+        half4 sampleColor;
+        if (u.hasWaterFlow > 0.5f && u.waterFlowStrength > 1e-5f) {
+            // Continuous 2-phase RG flow-map advection (effects/waterflow)
+            float2 flowRG = float2(waterFlowTex.sample(clampSampler, baseUV * u.waterFlowUVScale).rg);
+            float2 flowVec = (flowRG - float2(0.498f, 0.498f)) * 2.0f * u.waterFlowStrength;
+            float phase0 = fract(t * u.waterFlowSpeed);
+            float phase1 = fract(t * u.waterFlowSpeed + 0.5f);
+            float blendW = abs(2.0f * phase0 - 1.0f);
+            float2 uvA = clamp(finalUV - flowVec * phase0 * u.uvScale, 0.0f, 1.0f);
+            float2 uvB = clamp(finalUV - flowVec * phase1 * u.uvScale, 0.0f, 1.0f);
+            sampleColor = mix(tex.sample(clampSampler, uvA), tex.sample(clampSampler, uvB), half(blendW));
+        } else {
+            sampleColor = usesScroll
+                ? tex.sample(wrapSampler, finalUV)
+                : tex.sample(clampSampler, clamp(finalUV, 0.0f, 1.0f));
+        }
 
         // Optional lightweight 5-tap half-precision soft blur / bloom glow
         if (u.blurRadiusPx > 0.1f) {
@@ -281,6 +346,11 @@ public enum SceneShaders {
             rgb *= vig;
         }
 
+        if (u.hasOpacityMask > 0.5f) {
+            half oMask = opacityMaskTex.sample(clampSampler, baseUV * u.opacityMaskUVScale).r;
+            alphaMult *= oMask * half(u.opacityAlpha);
+        }
+
         half finalAlpha = clamp(sampleColor.a * alphaMult, 0.0h, 1.0h);
         return half4(rgb, finalAlpha);
     }
@@ -292,18 +362,21 @@ public enum SceneShaders {
         float lifetime;
         float minSize;
         float maxSize;
-        float spawnRadius;
         float angularVelMax;
         float driftAmplitude;
         float fadeInFrac;
         float fadeOutFrac;
         float hasTexture;       // 1.0 = sample sprite texture(0), 0.0 = procedural soft bokeh
         float isEmitterMode;    // 1.0 = ortho emitter (origin + ortho velocity), 0.0 = full-screen ambient
+        float emitterRotation;
         float padding0;
         float2 originOrtho;
+        float2 spawnExtent;
+        float2 emitterScale;
         float2 orthoSize;
         float2 velocityMin;
         float2 velocityMax;
+        float2 gravity;
         float2 parallaxOffset;
         float2 aspectScale;
         float2 texContentUVScale;
@@ -365,23 +438,29 @@ public enum SceneShaders {
             float lifeFrac = fract((t / max(u.lifetime, 0.2f)) + s0);
             float age = lifeFrac * u.lifetime;
 
-            // Random spawn inside circle of radius `spawnRadius` around `originOrtho`
-            float theta = s1 * 6.2831853f;
-            float r = sqrt(s2) * u.spawnRadius;
-            float2 spawnPos = u.originOrtho + float2(cos(theta), sin(theta)) * r;
+            // Random spawn inside ellipse/box scaled by emitter scale
+            float2 spawnOffset = float2((s1 * 2.0f - 1.0f) * u.spawnExtent.x, (s2 * 2.0f - 1.0f) * u.spawnExtent.y);
+            float ec = cos(u.emitterRotation);
+            float es = sin(u.emitterRotation);
+            float2 rotSpawn = float2(spawnOffset.x * ec - spawnOffset.y * es, spawnOffset.x * es + spawnOffset.y * ec);
+            float2 spawnPos = u.originOrtho + rotSpawn;
 
             float2 vel = mix(u.velocityMin, u.velocityMax, float2(s3, s4));
-            float2 posOrtho = spawnPos + vel * age;
+            float2 posOrtho = spawnPos + vel * age + 0.5f * u.gravity * age * age;
 
             float2 ortho = max(u.orthoSize, float2(1.0f));
             centerNDC = ((posOrtho / ortho) * 2.0f - 1.0f) * u.aspectScale + u.parallaxOffset;
 
             float sizeOrtho = mix(u.minSize, u.maxSize, s5);
-            // Wallpaper Engine particle `sizerandom` uses half-extent scaling relative to ortho units.
-            halfSizeNDC = (float2(sizeOrtho * 0.45f) / ortho) * u.aspectScale;
+            // Honor non-uniform emitter scale (e.g. stretched light shafts) while capping extreme aspect scale
+            float2 clampedScale = clamp(abs(u.emitterScale), float2(0.02f), float2(4.0f));
+            float2 scaleFactor = (abs(clampedScale.x - clampedScale.y) > 0.5f && min(clampedScale.x, clampedScale.y) < 0.2f)
+                ? clampedScale
+                : float2(1.0f);
+            halfSizeNDC = ((float2(sizeOrtho * 0.45f) * scaleFactor) / ortho) * u.aspectScale;
 
             float angVel = mix(-u.angularVelMax, u.angularVelMax, s4);
-            angle = s1 * 6.2831853f + angVel * age;
+            angle = u.emitterRotation + (u.angularVelMax > 0.01f ? s1 * 6.2831853f : 0.0f) + angVel * age;
 
             float fadeIn = smoothstep(0.0f, max(u.fadeInFrac, 0.02f), lifeFrac);
             float fadeOut = 1.0f - smoothstep(min(u.fadeOutFrac, 0.98f), 1.0f, lifeFrac);
@@ -504,6 +583,21 @@ public enum ProceduralSceneTextures {
                 ctx.addPath(path)
                 ctx.setFillColor(CGColor(red: 0.04, green: 0.08, blue: 0.15, alpha: 0.96))
                 ctx.fillPath()
+            }
+
+        case "light_shaft":
+            return renderTexture(width: 128, height: 256) { ctx, w, h in
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                let colors = [
+                    CGColor(red: 1.0, green: 0.95, blue: 0.80, alpha: 0.0),
+                    CGColor(red: 1.0, green: 0.95, blue: 0.82, alpha: 0.28),
+                    CGColor(red: 1.0, green: 0.92, blue: 0.75, alpha: 0.0)
+                ] as CFArray
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 0.5, 1.0]) {
+                    ctx.addEllipse(in: CGRect(x: w * 0.1, y: 0, width: w * 0.8, height: h))
+                    ctx.clip()
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: h), options: [])
+                }
             }
 
         case "rain":

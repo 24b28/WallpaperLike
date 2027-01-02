@@ -12,10 +12,15 @@ public enum SceneBlendMode: String, Codable, CaseIterable, Sendable {
 /// Composable per-layer Metal effects executed in a single fragment pass (zero ping-pong targets).
 public enum SceneLayerEffect: Codable, Equatable, Sendable {
     case waterWaves(speed: Float, amplitude: Float, frequency: Float, direction: Float = 0.0, mask: SceneTextureSource? = nil)
+    /// Continuous 2-phase RG flow-map water/cloud flow (`effects/waterflow`).
+    case waterFlow(speed: Float, strength: Float, flowMap: SceneTextureSource? = nil)
     /// Normal/refraction water ripple shimmer (`effects/waterripple`).
     case waterRipple(speed: Float, strength: Float, scale: Float, mask: SceneTextureSource? = nil)
-    /// Directional RG flow-map shake/breathing effect (`flowMask = (rg - 0.498) * 2.0`).
-    case flowShake(speed: Float, strength: Float, flowMap: SceneTextureSource? = nil)
+    /// Directional RG flow-map shake/breathing/blinking effect (`flowMask = (rg - 0.498) * 2.0`).
+    /// `directionMode`: 0 = center (-1..1), 1 = one-way (0..1, used for blinking with tight bounds like 0.99..0.997), 2 = negative (-1..0).
+    case flowShake(speed: Float, strength: Float, boundsMin: Float = 0.0, boundsMax: Float = 1.0, directionMode: Int = 0, flowMap: SceneTextureSource? = nil)
+    /// Painted opacity mask (`effects/opacity`).
+    case opacityMask(alpha: Float, mask: SceneTextureSource? = nil)
     case foliageSway(speed: Float, amplitude: Float, frequency: Float, mask: SceneTextureSource? = nil)
     case scroll(velocityX: Float, velocityY: Float)
     case pulse(speed: Float, minAlpha: Float, maxAlpha: Float, tintOnly: Bool = false, tintHighR: Float = 1.0, tintHighG: Float = 1.0, tintHighB: Float = 1.0)
@@ -89,10 +94,12 @@ public struct SceneAudioTrack: Codable, Equatable, Sendable {
     }
 }
 
-/// Single textured quad layer in the scene graph.
+/// Single textured quad or Puppet Warp `.mdl` mesh layer in the scene graph.
 public struct SceneLayer: Codable, Equatable, Sendable {
     public var name: String
     public var texture: SceneTextureSource
+    /// Optional `.mdl` Puppet Warp mesh source (assembles detached atlas parts).
+    public var puppetMesh: SceneTextureSource?
     /// Center position in orthographic scene coordinates (`[0, orthoWidth] x [0, orthoHeight]`).
     public var originX: Float
     public var originY: Float
@@ -112,6 +119,7 @@ public struct SceneLayer: Codable, Equatable, Sendable {
     public init(
         name: String,
         texture: SceneTextureSource,
+        puppetMesh: SceneTextureSource? = nil,
         originX: Float,
         originY: Float,
         width: Float,
@@ -129,6 +137,7 @@ public struct SceneLayer: Codable, Equatable, Sendable {
     ) {
         self.name = name
         self.texture = texture
+        self.puppetMesh = puppetMesh
         self.originX = originX
         self.originY = originY
         self.width = width
@@ -155,7 +164,11 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
     /// Emitter origin in scene ortho coordinates (nil = full-screen ambient distribution).
     public var originX: Float?
     public var originY: Float?
-    public var spawnRadius: Float
+    public var spawnExtentX: Float
+    public var spawnExtentY: Float
+    public var scaleX: Float
+    public var scaleY: Float
+    public var rotationRadians: Float
     public var lifetime: Float
     public var minSize: Float
     public var maxSize: Float
@@ -163,6 +176,8 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
     public var velocityMinY: Float
     public var velocityMaxX: Float
     public var velocityMaxY: Float
+    public var gravityX: Float
+    public var gravityY: Float
     public var angularVelocityMax: Float
     public var driftAmplitude: Float
     public var fadeInFraction: Float
@@ -178,7 +193,11 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
         color: [Float] = [0.65, 0.92, 1.0, 0.72],
         originX: Float? = nil,
         originY: Float? = nil,
-        spawnRadius: Float = 0,
+        spawnExtentX: Float = 0,
+        spawnExtentY: Float = 0,
+        scaleX: Float = 1.0,
+        scaleY: Float = 1.0,
+        rotationRadians: Float = 0.0,
         lifetime: Float = 6.0,
         minSize: Float = 4.0,
         maxSize: Float = 12.0,
@@ -186,6 +205,8 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
         velocityMinY: Float = 0.035,
         velocityMaxX: Float? = nil,
         velocityMaxY: Float? = nil,
+        gravityX: Float = 0.0,
+        gravityY: Float = 0.0,
         angularVelocityMax: Float = 0.0,
         driftAmplitude: Float = 0.025,
         fadeInFraction: Float = 0.12,
@@ -200,7 +221,11 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
         self.color = color
         self.originX = originX
         self.originY = originY
-        self.spawnRadius = spawnRadius
+        self.spawnExtentX = spawnExtentX
+        self.spawnExtentY = spawnExtentY
+        self.scaleX = scaleX
+        self.scaleY = scaleY
+        self.rotationRadians = rotationRadians
         self.lifetime = max(0.2, lifetime)
         self.minSize = minSize
         self.maxSize = maxSize
@@ -208,6 +233,8 @@ public struct SceneParticleEmitter: Codable, Equatable, Sendable {
         self.velocityMinY = velocityMinY
         self.velocityMaxX = velocityMaxX ?? velocityMinX
         self.velocityMaxY = velocityMaxY ?? velocityMinY
+        self.gravityX = gravityX
+        self.gravityY = gravityY
         self.angularVelocityMax = angularVelocityMax
         self.driftAmplitude = driftAmplitude
         self.fadeInFraction = fadeInFraction
@@ -495,10 +522,11 @@ public enum SceneLoader {
             guard visible else { continue }
             let name = (obj["name"] as? String) ?? "Layer"
 
-            // Detect embedded sound layers
+            // Detect embedded sound layers (skip tracks whose default volume is 0, e.g. alternate OST variants)
             if let soundList = obj["sound"] as? [String], let firstSound = soundList.first {
                 let vol = floatValue(obj["volume"]) ?? 1.0
-                if let audioSource = resolveAssetPath(firstSound, archive: archive, baseDirectory: baseDirectory) {
+                if vol > 0.001,
+                   let audioSource = resolveAssetPath(firstSound, archive: archive, baseDirectory: baseDirectory) {
                     audioTracks.append(SceneAudioTrack(name: name, source: audioSource, volume: vol, loop: true))
                 }
                 continue
@@ -518,8 +546,7 @@ public enum SceneLoader {
                     name: name,
                     particlePath: particlePath,
                     obj: obj,
-                    resolvedOrigin: (resolved.originX, resolved.originY),
-                    resolvedParallax: resolved.parallaxX,
+                    resolved: resolved,
                     zOrder: objIndex,
                     archive: archive
                 ) {
@@ -528,7 +555,7 @@ public enum SceneLoader {
                 continue
             }
 
-            // Image layer
+            // Image layer (or Puppet Warp `.mdl` layer)
             guard let imageRef = obj["image"] as? String else { continue }
             let textureSource = resolveImageTexture(
                 modelPath: imageRef,
@@ -536,21 +563,30 @@ public enum SceneLoader {
                 baseDirectory: baseDirectory
             )
             guard let textureSource else { continue }
+            let puppetMeshSource = resolvePuppetMesh(
+                modelPath: imageRef,
+                archive: archive,
+                baseDirectory: baseDirectory
+            )
 
             let size = parseVec(obj["size"])
             let alpha = floatValue(obj["alpha"]) ?? 1.0
 
-            let (effects, extraRotation, skippedEffects) = parseEffects(
+            let (effects, extraRotation, depthParallaxSens, skippedEffects) = parseEffects(
                 obj["effects"] as? [[String: Any]] ?? [],
                 archive: archive
             )
             unsupportedSet.formUnion(skippedEffects)
             let blendMode = resolveBlendMode(modelPath: imageRef, archive: archive)
 
+            let finalParallaxX = depthParallaxSens.map { max(-0.5, min($0 * 0.45, 2.5)) } ?? resolved.parallaxX
+            let finalParallaxY = depthParallaxSens.map { max(-0.5, min($0 * 0.35, 2.0)) } ?? resolved.parallaxY
+
             layers.append(
                 SceneLayer(
                     name: name,
                     texture: textureSource,
+                    puppetMesh: puppetMeshSource,
                     originX: resolved.originX,
                     originY: resolved.originY,
                     width: size.count >= 1 ? size[0] : orthoW,
@@ -559,8 +595,8 @@ public enum SceneLoader {
                     scaleY: resolved.scaleY,
                     rotationRadians: resolved.rotation + extraRotation,
                     alpha: alpha,
-                    parallaxDepthX: resolved.parallaxX,
-                    parallaxDepthY: resolved.parallaxY,
+                    parallaxDepthX: finalParallaxX,
+                    parallaxDepthY: finalParallaxY,
                     blendMode: blendMode,
                     visible: true,
                     effects: effects,
@@ -701,6 +737,33 @@ public enum SceneLoader {
         return nil
     }
 
+    private static func resolvePuppetMesh(
+        modelPath: String,
+        archive: PKGArchive?,
+        baseDirectory: URL?
+    ) -> SceneTextureSource? {
+        if let archive,
+           let modelData = archive.data(forPath: modelPath),
+           let modelObj = try? JSONSerialization.jsonObject(with: modelData) as? [String: Any],
+           let puppetPath = modelObj["puppet"] as? String {
+            if archive.contains(path: puppetPath) {
+                return .pkgPath(puppetPath)
+            }
+        }
+        if let baseDirectory {
+            let modelURL = baseDirectory.appendingPathComponent(modelPath)
+            if let modelData = try? Data(contentsOf: modelURL),
+               let modelObj = try? JSONSerialization.jsonObject(with: modelData) as? [String: Any],
+               let puppetPath = modelObj["puppet"] as? String {
+                let puppetURL = baseDirectory.appendingPathComponent(puppetPath)
+                if FileManager.default.fileExists(atPath: puppetURL.path) {
+                    return .filePath(puppetURL.path)
+                }
+            }
+        }
+        return nil
+    }
+
     private static func resolveBlendMode(modelPath: String, archive: PKGArchive?) -> SceneBlendMode {
         guard let archive,
               let modelData = archive.data(forPath: modelPath),
@@ -724,8 +787,7 @@ public enum SceneLoader {
         name: String,
         particlePath: String,
         obj: [String: Any],
-        resolvedOrigin: (Float, Float),
-        resolvedParallax: Float,
+        resolved: ResolvedTransform,
         zOrder: Int,
         archive: PKGArchive?
     ) -> SceneParticleEmitter? {
@@ -737,7 +799,8 @@ public enum SceneLoader {
         var blendMode: SceneBlendMode = .normal
         var maxCount = 24
         var rate: Float = 3.0
-        var spawnRadius: Float = 200.0
+        var spawnExtentX: Float = 200.0
+        var spawnExtentY: Float = 200.0
         var lifetime: Float = 4.0
         var minSize: Float = 40.0
         var maxSize: Float = 80.0
@@ -745,6 +808,8 @@ public enum SceneLoader {
         var velMinY: Float = 0.0
         var velMaxX: Float = 0.0
         var velMaxY: Float = 0.0
+        var gravX: Float = 0.0
+        var gravY: Float = 0.0
         var angVelMax: Float = 0.0
         var initAlpha: Float = 0.85
         var fadeIn: Float = 0.15
@@ -786,7 +851,14 @@ public enum SceneLoader {
 
             if let emitters = pObj["emitter"] as? [[String: Any]], let firstEmitter = emitters.first {
                 rate = floatValue(firstEmitter["rate"]) ?? rate
-                spawnRadius = floatValue(firstEmitter["distancemax"]) ?? spawnRadius
+                let distVec = parseVec(firstEmitter["distancemax"])
+                if distVec.count >= 2 {
+                    spawnExtentX = distVec[0]
+                    spawnExtentY = distVec[1]
+                } else if let distScalar = floatValue(firstEmitter["distancemax"]) {
+                    spawnExtentX = distScalar
+                    spawnExtentY = distScalar
+                }
             }
 
             if let initializers = pObj["initializer"] as? [[String: Any]] {
@@ -826,19 +898,26 @@ public enum SceneLoader {
 
             if let operators = pObj["operator"] as? [[String: Any]] {
                 for op in operators {
-                    if (op["name"] as? String ?? "").lowercased() == "alphafade" {
+                    let opName = (op["name"] as? String ?? "").lowercased()
+                    if opName == "alphafade" {
                         fadeIn = floatValue(op["fadeintime"]) ?? fadeIn
                         fadeOut = floatValue(op["fadeouttime"]) ?? fadeOut
+                    } else if opName == "movement" {
+                        let g = parseVec(op["gravity"])
+                        if g.count >= 2 {
+                            gravX = g[0]
+                            gravY = g[1]
+                        }
                     }
                 }
             }
         }
 
-        let activeCount = min(max(Int((rate * lifetime).rounded()), 2), min(maxCount, 128))
+        let activeCount = min(max(Int((rate * lifetime).rounded()), 1), min(maxCount, 128))
         let finalAlpha = min(max(initAlpha * objAlpha, 0.05), 1.0)
         col[3] = finalAlpha
 
-        if abs(velMinX) < 1e-3 && abs(velMaxX) < 1e-3 && abs(velMinY) < 1e-3 && abs(velMaxY) < 1e-3 {
+        if abs(velMinX) < 1e-3 && abs(velMaxX) < 1e-3 && abs(velMinY) < 1e-3 && abs(velMaxY) < 1e-3 && abs(gravY) < 1e-3 {
             velMinX = -25.0
             velMaxX = 35.0
             velMinY = 12.0
@@ -850,9 +929,13 @@ public enum SceneLoader {
             texture: textureSource,
             count: activeCount,
             color: col,
-            originX: hasExplicitOrigin ? resolvedOrigin.0 : nil,
-            originY: hasExplicitOrigin ? resolvedOrigin.1 : nil,
-            spawnRadius: spawnRadius,
+            originX: hasExplicitOrigin ? resolved.originX : nil,
+            originY: hasExplicitOrigin ? resolved.originY : nil,
+            spawnExtentX: spawnExtentX * abs(resolved.scaleX),
+            spawnExtentY: spawnExtentY * abs(resolved.scaleY),
+            scaleX: resolved.scaleX,
+            scaleY: resolved.scaleY,
+            rotationRadians: resolved.rotation,
             lifetime: lifetime,
             minSize: minSize,
             maxSize: maxSize,
@@ -860,11 +943,13 @@ public enum SceneLoader {
             velocityMinY: velMinY,
             velocityMaxX: velMaxX,
             velocityMaxY: velMaxY,
+            gravityX: gravX,
+            gravityY: gravY,
             angularVelocityMax: angVelMax,
             driftAmplitude: 0.0,
             fadeInFraction: fadeIn,
             fadeOutFraction: fadeOut,
-            parallaxDepth: resolvedParallax,
+            parallaxDepth: resolved.parallaxX,
             blendMode: blendMode,
             zOrder: zOrder
         )
@@ -872,6 +957,9 @@ public enum SceneLoader {
 
     private static func fallbackProceduralParticleTexture(for hint: String) -> SceneTextureSource? {
         let lower = hint.lowercased()
+        if lower.contains("light_shaft") || lower.contains("shaft") || lower.contains("beam") {
+            return .procedural("light_shaft")
+        }
         if lower.contains("fog") || lower.contains("smoke") || lower.contains("cloud") {
             return .procedural("fog")
         }
@@ -887,52 +975,104 @@ public enum SceneLoader {
         return nil
     }
 
+    /// Reads a shader constant supporting both newer short keys (`speed`) and legacy `ui_editor_properties_speed`.
+    private static func constFloat(_ consts: [String: Any], _ key: String) -> Float? {
+        floatValue(consts[key]) ?? floatValue(consts["ui_editor_properties_\(key)"])
+    }
+
+    private static func constVec(_ consts: [String: Any], _ key: String) -> [Float] {
+        let v = parseVec(consts[key])
+        return v.isEmpty ? parseVec(consts["ui_editor_properties_\(key)"]) : v
+    }
+
     private static func parseEffects(
         _ rawEffects: [[String: Any]],
         archive: PKGArchive?
-    ) -> (effects: [SceneLayerEffect], extraRotation: Float, skipped: Set<String>) {
+    ) -> (effects: [SceneLayerEffect], extraRotation: Float, depthParallaxSens: Float?, skipped: Set<String>) {
         var result: [SceneLayerEffect] = []
         var extraRotation: Float = 0.0
+        var depthParallaxSens: Float?
         var skipped = Set<String>()
 
         for eff in rawEffects {
             if let visible = boolValue(eff["visible"]), !visible { continue }
             let file = ((eff["file"] as? String) ?? (eff["name"] as? String) ?? "").lowercased()
-            let firstPass = (eff["passes"] as? [[String: Any]])?.first
+            let passes = eff["passes"] as? [[String: Any]] ?? []
+            let firstPass = passes.first
             let consts = firstPass?["constantshadervalues"] as? [String: Any] ?? [:]
             let combos = firstPass?["combos"] as? [String: Any] ?? [:]
             let textures = firstPass?["textures"] as? [Any] ?? []
             let maskSource = resolveMaskTexture(from: textures, archive: archive)
 
             if file.contains("waterwave") {
-                let speed = floatValue(consts["ui_editor_properties_speed"]) ?? 5.0
-                let rawStrength = floatValue(consts["ui_editor_properties_strength"]) ?? 0.1
-                let scale = floatValue(consts["ui_editor_properties_scale"]) ?? 20.0
-                let direction = floatValue(consts["ui_editor_properties_direction"]) ?? 0.0
+                let speed = constFloat(consts, "speed") ?? 5.0
+                let rawStrength = constFloat(consts, "strength") ?? 0.1
+                let scale = constFloat(consts, "scale") ?? 20.0
+                let direction = constFloat(consts, "direction") ?? 0.0
                 let amp = min(max(rawStrength * rawStrength, 0.0002), 0.04)
                 result.append(.waterWaves(speed: speed, amplitude: amp, frequency: max(1.0, scale), direction: direction, mask: maskSource))
+            } else if file.contains("waterflow") {
+                let speed = constFloat(consts, "speed") ?? 0.15
+                let strength = constFloat(consts, "strength") ?? 0.35
+                result.append(.waterFlow(speed: speed, strength: min(max(strength * 0.04, 0.001), 0.05), flowMap: maskSource))
             } else if file.contains("waterripple") {
-                let speed = floatValue(consts["ui_editor_properties_animation_speed"]) ?? 0.15
-                let strength = floatValue(consts["ui_editor_properties_ripple_strength"]) ?? 0.03
-                let scale = floatValue(consts["ui_editor_properties_ripple_scale"]) ?? 1.0
+                let speed = constFloat(consts, "animation_speed") ?? constFloat(consts, "speed") ?? 0.15
+                let strength = constFloat(consts, "ripple_strength") ?? constFloat(consts, "strength") ?? 0.03
+                let scale = constFloat(consts, "ripple_scale") ?? constFloat(consts, "scale") ?? 1.0
                 result.append(.waterRipple(speed: speed, strength: min(max(strength * 0.08, 0.0003), 0.008), scale: max(0.25, scale), mask: maskSource))
             } else if file.contains("shake") {
-                let speed = floatValue(consts["ui_editor_properties_speed"]) ?? 1.0
-                let rawStrength = floatValue(consts["ui_editor_properties_strength"]) ?? 0.1
-                result.append(.flowShake(speed: speed, strength: min(max(rawStrength, 0.01), 0.5), flowMap: maskSource))
+                let speed = constFloat(consts, "speed") ?? 1.0
+                let rawStrength = constFloat(consts, "strength") ?? 0.1
+                let bounds = constVec(consts, "bounds")
+                let bMin = bounds.count >= 1 ? bounds[0] : 0.0
+                let bMax = bounds.count >= 2 ? bounds[1] : 1.0
+                let dirMode = intValue(combos["DIRECTION"]) ?? 0
+                result.append(.flowShake(
+                    speed: speed,
+                    strength: min(max(rawStrength, 0.01), 0.5),
+                    boundsMin: bMin,
+                    boundsMax: max(bMax, bMin + 0.001),
+                    directionMode: dirMode,
+                    flowMap: maskSource
+                ))
+            } else if file.contains("opacity") {
+                let alpha = constFloat(consts, "alpha") ?? 1.0
+                result.append(.opacityMask(alpha: min(max(alpha, 0.0), 1.0), mask: maskSource))
             } else if file.contains("foliage") {
-                let speed = floatValue(consts["ui_editor_properties_speed"]) ?? 1.2
-                let rawStrength = floatValue(consts["ui_editor_properties_strength"]) ?? 0.1
-                let amp = min(max(rawStrength * rawStrength, 0.0003), 0.02)
-                result.append(.foliageSway(speed: speed, amplitude: amp, frequency: 6.0, mask: maskSource))
+                let speed = constFloat(consts, "speeduv") ?? constFloat(consts, "speed") ?? 4.0
+                let rawStrength = constFloat(consts, "strength") ?? 0.5
+                // Matches foliagesway.frag: v_Params.z = g_Strength * 0.01
+                let amp = min(max(rawStrength * 0.008, 0.0005), 0.016)
+                let freq = max(3.0, (constFloat(consts, "scale") ?? 0.04) * 180.0)
+                result.append(.foliageSway(speed: speed, amplitude: amp, frequency: freq, mask: maskSource))
+            } else if file.contains("depthparallax") {
+                if let sens = constFloat(consts, "sens") {
+                    depthParallaxSens = sens
+                }
+            } else if file.contains("shine") || file.contains("godray") || file.contains("lightshaft") || file.contains("sunbeam") {
+                // `effects/shine` stores ray parameters on pass 1 (`shine_cast`).
+                let rayConsts = (passes.count > 1 ? passes[1]["constantshadervalues"] as? [String: Any] : nil) ?? consts
+                let speed = constFloat(rayConsts, "speed") ?? 0.5
+                let intensity = constFloat(rayConsts, "rayintensity")
+                    ?? constFloat(rayConsts, "intensity")
+                    ?? constFloat(rayConsts, "strength")
+                    ?? 0.35
+                let col = constVec(rayConsts, "color")
+                result.append(.godRays(
+                    speed: abs(speed) > 0.01 ? speed : 0.4,
+                    strength: min(max(intensity * 0.28, 0.05), 0.75),
+                    r: col.count >= 1 ? col[0] : 1.0,
+                    g: col.count >= 2 ? col[1] : 0.96,
+                    b: col.count >= 3 ? col[2] : 0.85
+                ))
             } else if file.contains("scroll") {
-                let speedX = floatValue(consts["ui_editor_properties_speed_x"]) ?? 0.02
-                let speedY = floatValue(consts["ui_editor_properties_speed_y"]) ?? 0.0
+                let speedX = constFloat(consts, "speed_x") ?? 0.02
+                let speedY = constFloat(consts, "speed_y") ?? 0.0
                 result.append(.scroll(velocityX: speedX, velocityY: speedY))
             } else if file.contains("pulse") {
-                let speed = floatValue(consts["ui_editor_properties_pulse_speed"]) ?? 2.0
+                let speed = constFloat(consts, "pulse_speed") ?? constFloat(consts, "speed") ?? 2.0
                 let pulseAlpha = floatValue(combos["PULSEALPHA"]) ?? 1.0
-                let tintHigh = parseVec(consts["ui_editor_properties_tint_high"])
+                let tintHigh = constVec(consts, "tint_high")
                 let tr = tintHigh.count >= 1 ? tintHigh[0] : 1.0
                 let tg = tintHigh.count >= 2 ? tintHigh[1] : 1.0
                 let tb = tintHigh.count >= 3 ? tintHigh[2] : 1.0
@@ -946,10 +1086,10 @@ public enum SceneLoader {
                     tintHighB: tb
                 ))
             } else if file.contains("clouds") {
-                let speedVec = parseVec(consts["ui_editor_properties_speed"])
-                let scaleVec = parseVec(consts["ui_editor_properties_scale"])
-                let colorVec = parseVec(consts["ui_editor_properties_color_start"])
-                let alpha = floatValue(consts["ui_editor_properties_alpha"]) ?? 0.65
+                let speedVec = constVec(consts, "speed")
+                let scaleVec = constVec(consts, "scale")
+                let colorVec = constVec(consts, "color_start")
+                let alpha = constFloat(consts, "alpha") ?? 0.65
                 result.append(.clouds(
                     speedX: speedVec.count >= 1 ? speedVec[0] : -0.15,
                     speedY: speedVec.count >= 2 ? speedVec[1] : 0.05,
@@ -962,39 +1102,28 @@ public enum SceneLoader {
                 ))
             } else if file.contains("blur") || file.contains("bloom") {
                 let isBloom = file.contains("bloom")
-                let scaleVec = parseVec(consts["ui_editor_properties_scale"])
+                let scaleVec = constVec(consts, "scale")
                 let radius = scaleVec.first ?? (isBloom ? 2.2 : 1.4)
-                let bloomStr = isBloom ? (floatValue(consts["ui_editor_properties_strength"]) ?? 0.45) : 0.0
+                let bloomStr = isBloom ? (constFloat(consts, "strength") ?? 0.45) : 0.0
                 result.append(.softBlur(radiusPx: min(max(radius, 0.5), 4.0), bloomStrength: min(max(bloomStr, 0.0), 1.0)))
             } else if file.contains("chromatic") || file.contains("glitch") {
-                let strength = floatValue(consts["ui_editor_properties_strength"]) ?? 0.003
+                let strength = constFloat(consts, "strength") ?? 0.003
                 result.append(.chromaticAberration(strength: min(max(strength, 0.0005), 0.015)))
-            } else if file.contains("godray") || file.contains("lightshaft") || file.contains("sunbeam") {
-                let speed = floatValue(consts["ui_editor_properties_speed"]) ?? 0.6
-                let strength = floatValue(consts["ui_editor_properties_intensity"]) ?? floatValue(consts["ui_editor_properties_strength"]) ?? 0.35
-                let col = parseVec(consts["ui_editor_properties_color"])
-                result.append(.godRays(
-                    speed: speed,
-                    strength: min(max(strength, 0.05), 0.85),
-                    r: col.count >= 1 ? col[0] : 1.0,
-                    g: col.count >= 2 ? col[1] : 0.96,
-                    b: col.count >= 3 ? col[2] : 0.85
-                ))
             } else if file.contains("spin") {
-                let speed = floatValue(consts["ui_editor_properties_speed"]) ?? 0.5
+                let speed = constFloat(consts, "speed") ?? 0.5
                 result.append(.spin(speedRadiansPerSec: speed))
             } else if file.contains("transform") {
-                if let angle = floatValue(consts["ui_editor_properties_angle"]) {
+                if let angle = constFloat(consts, "angle") {
                     extraRotation += angle
                 }
             } else if file.contains("tint") {
-                let col = parseVec(consts["ui_editor_properties_color"])
-                let alpha = floatValue(consts["ui_editor_properties_alpha"]) ?? 0.5
+                let col = constVec(consts, "color")
+                let alpha = constFloat(consts, "alpha") ?? 0.5
                 if col.count >= 3 {
                     result.append(.tint(r: col[0], g: col[1], b: col[2], strength: min(max(alpha, 0.0), 1.0)))
                 }
             } else if file.contains("vignette") {
-                let strength = floatValue(consts["ui_editor_properties_strength"]) ?? 0.35
+                let strength = constFloat(consts, "strength") ?? 0.35
                 result.append(.vignette(strength: strength))
             } else if !file.isEmpty && !file.contains("blend") {
                 let shortName = URL(fileURLWithPath: file).deletingLastPathComponent().lastPathComponent
@@ -1003,7 +1132,7 @@ public enum SceneLoader {
                 }
             }
         }
-        return (result, extraRotation, skipped)
+        return (result, extraRotation, depthParallaxSens, skipped)
     }
 
     private static func resolveMaskTexture(from textures: [Any], archive: PKGArchive?) -> SceneTextureSource? {

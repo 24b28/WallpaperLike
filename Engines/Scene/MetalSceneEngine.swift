@@ -15,33 +15,40 @@ import QuartzCore
 /// - Spring-damped passive global cursor parallax without blocking Finder clicks
 @MainActor
 public final class MetalSceneEngine: WallpaperEngine {
+    private struct WaterWaveSlot {
+        var params: SIMD4<Float> = .zero
+        var maskUVScale: SIMD2<Float> = SIMD2<Float>(1, 1)
+        var padding: SIMD2<Float> = .zero
+    }
+
+    private struct FlowShakeSlot {
+        var params: SIMD4<Float> = .zero
+        var flowUVScale: SIMD2<Float> = SIMD2<Float>(1, 1)
+        var directionMode: Float = 0
+        var active: Float = 0
+    }
+
     private struct LayerUniforms {
         var centerNDC: SIMD2<Float>
         var halfSizeNDC: SIMD2<Float>
         var parallaxOffset: SIMD2<Float>
         var uvOffset: SIMD2<Float>
         var uvScale: SIMD2<Float>
-        var waterMaskUVScale: SIMD2<Float>
-        var water2MaskUVScale: SIMD2<Float>
-        var shakeFlowUVScale: SIMD2<Float>
+        var opacityMaskUVScale: SIMD2<Float>
+        var swayMaskUVScale: SIMD2<Float>
+        var waterFlowUVScale: SIMD2<Float>
         var rippleMaskUVScale: SIMD2<Float>
         var rotation: Float
         var alpha: Float
         var time: Float
-        var waterSpeed: Float
-        var waterAmp: Float
-        var waterFreq: Float
-        var waterDir: Float
-        var water2Speed: Float
-        var water2Amp: Float
-        var water2Freq: Float
-        var water2Dir: Float
+        var opacityAlpha: Float
+        var hasOpacityMask: Float
+        var waterFlowSpeed: Float
+        var waterFlowStrength: Float
+        var hasWaterFlow: Float
         var rippleSpeed: Float
         var rippleStrength: Float
         var rippleScale: Float
-        var shakeSpeed: Float
-        var shakeStrength: Float
-        var hasShakeFlowMap: Float
         var swaySpeed: Float
         var swayAmp: Float
         var swayFreq: Float
@@ -65,6 +72,8 @@ public final class MetalSceneEngine: WallpaperEngine {
         var vignetteStrength: Float
         var padding1: Float
         var padding2: SIMD2<Float>
+        var water: (WaterWaveSlot, WaterWaveSlot, WaterWaveSlot, WaterWaveSlot, WaterWaveSlot)
+        var shake: (FlowShakeSlot, FlowShakeSlot, FlowShakeSlot)
     }
 
     private struct ParticleUniforms {
@@ -72,18 +81,21 @@ public final class MetalSceneEngine: WallpaperEngine {
         var lifetime: Float
         var minSize: Float
         var maxSize: Float
-        var spawnRadius: Float
         var angularVelMax: Float
         var driftAmplitude: Float
         var fadeInFrac: Float
         var fadeOutFrac: Float
         var hasTexture: Float
         var isEmitterMode: Float
+        var emitterRotation: Float
         var padding0: Float
         var originOrtho: SIMD2<Float>
+        var spawnExtent: SIMD2<Float>
+        var emitterScale: SIMD2<Float>
         var orthoSize: SIMD2<Float>
         var velocityMin: SIMD2<Float>
         var velocityMax: SIMD2<Float>
+        var gravity: SIMD2<Float>
         var parallaxOffset: SIMD2<Float>
         var aspectScale: SIMD2<Float>
         var texContentUVScale: SIMD2<Float>
@@ -109,34 +121,51 @@ public final class MetalSceneEngine: WallpaperEngine {
         }
     }
 
+    private struct PreparedTextureSlot {
+        let texture: MTLTexture
+        let uvScale: SIMD2<Float>
+    }
+
+    private struct PuppetMeshVertexGPU {
+        var position: SIMD2<Float>
+        var uv: SIMD2<Float>
+    }
+
+    private struct PreparedPuppetMesh {
+        let vertexBuffer: MTLBuffer
+        let indexBuffer: MTLBuffer
+        let indexCount: Int
+    }
+
     private struct PreparedLayer {
         let layer: SceneLayer
         let texture: MTLTexture
+        let puppetMesh: PreparedPuppetMesh?
         let albedoContentUVScale: SIMD2<Float>
-        let waterMask: MTLTexture?
-        let waterMaskUVScale: SIMD2<Float>
-        let water2Mask: MTLTexture?
-        let water2MaskUVScale: SIMD2<Float>
-        let shakeFlowMap: MTLTexture?
-        let shakeFlowUVScale: SIMD2<Float>
-        let rippleMask: MTLTexture?
-        let rippleMaskUVScale: SIMD2<Float>
-        let swayMask: MTLTexture?
+        let waterMasks: [PreparedTextureSlot?]
+        let shakeFlows: [PreparedTextureSlot?]
+        let opacityMask: PreparedTextureSlot?
+        let swayMask: PreparedTextureSlot?
+        let waterFlowMap: PreparedTextureSlot?
+        let rippleMask: PreparedTextureSlot?
         let spriteFrames: [TEXSpriteFrame]
         let totalSpriteDuration: Float
     }
 
     private struct DecodedLayerAssets: Sendable {
         let albedo: DecodedTexture
-        let waterMask: DecodedTexture?
-        let water2Mask: DecodedTexture?
-        let shakeFlowMap: DecodedTexture?
-        let rippleMask: DecodedTexture?
+        let puppetMesh: MDLMesh?
+        let waterMasks: [DecodedTexture?]
+        let shakeFlows: [DecodedTexture?]
+        let opacityMask: DecodedTexture?
         let swayMask: DecodedTexture?
+        let waterFlowMap: DecodedTexture?
+        let rippleMask: DecodedTexture?
     }
 
     private struct SendablePipelines: @unchecked Sendable {
         let layerPipelines: [SceneBlendMode: MTLRenderPipelineState]
+        let puppetPipelines: [SceneBlendMode: MTLRenderPipelineState]
         let particlePipelines: [SceneBlendMode: MTLRenderPipelineState]
     }
 
@@ -148,6 +177,7 @@ public final class MetalSceneEngine: WallpaperEngine {
     private var commandQueue: MTLCommandQueue?
     private var whitePlaceholderTexture: MTLTexture?
     private var layerPipelines: [SceneBlendMode: MTLRenderPipelineState] = [:]
+    private var puppetPipelines: [SceneBlendMode: MTLRenderPipelineState] = [:]
     private var particlePipelines: [SceneBlendMode: MTLRenderPipelineState] = [:]
     private var metalLayer: CAMetalLayer?
     private var displayLink: CADisplayLink?
@@ -197,38 +227,49 @@ public final class MetalSceneEngine: WallpaperEngine {
             var map: [Int: DecodedLayerAssets] = [:]
             for (idx, layer) in bundle.document.layers.enumerated() where layer.visible {
                 guard let albedo = Self.decodeTexture(for: layer.texture, bundle: bundle) else { continue }
-                var waterMask: DecodedTexture?
-                var water2Mask: DecodedTexture?
-                var shakeFlowMap: DecodedTexture?
-                var rippleMask: DecodedTexture?
+                var waterMasks: [DecodedTexture?] = Array(repeating: nil, count: 5)
+                var shakeFlows: [DecodedTexture?] = Array(repeating: nil, count: 3)
+                var opacityMask: DecodedTexture?
                 var swayMask: DecodedTexture?
+                var waterFlowMap: DecodedTexture?
+                var rippleMask: DecodedTexture?
                 var waterIdx = 0
+                var shakeIdx = 0
+
                 for effect in layer.effects {
                     switch effect {
                     case let .waterWaves(_, _, _, _, mask):
-                        if waterIdx == 0 {
-                            if let mask { waterMask = Self.decodeTexture(for: mask, bundle: bundle) }
-                        } else if waterIdx == 1 {
-                            if let mask { water2Mask = Self.decodeTexture(for: mask, bundle: bundle) }
+                        if waterIdx < 5 {
+                            if let mask { waterMasks[waterIdx] = Self.decodeTexture(for: mask, bundle: bundle) }
+                            waterIdx += 1
                         }
-                        waterIdx += 1
-                    case let .waterRipple(_, _, _, mask):
-                        if let mask { rippleMask = Self.decodeTexture(for: mask, bundle: bundle) }
-                    case let .flowShake(_, _, flowMap):
-                        if let flowMap { shakeFlowMap = Self.decodeTexture(for: flowMap, bundle: bundle) }
+                    case let .flowShake(_, _, _, _, _, flowMap):
+                        if shakeIdx < 3 {
+                            if let flowMap { shakeFlows[shakeIdx] = Self.decodeTexture(for: flowMap, bundle: bundle) }
+                            shakeIdx += 1
+                        }
+                    case let .opacityMask(_, mask):
+                        if let mask { opacityMask = Self.decodeTexture(for: mask, bundle: bundle) }
                     case let .foliageSway(_, _, _, mask):
                         if let mask { swayMask = Self.decodeTexture(for: mask, bundle: bundle) }
+                    case let .waterFlow(_, _, flowMap):
+                        if let flowMap { waterFlowMap = Self.decodeTexture(for: flowMap, bundle: bundle) }
+                    case let .waterRipple(_, _, _, mask):
+                        if let mask { rippleMask = Self.decodeTexture(for: mask, bundle: bundle) }
                     default:
                         break
                     }
                 }
+                let parsedPuppet: MDLMesh? = layer.puppetMesh.flatMap { Self.decodePuppetMesh(for: $0, bundle: bundle) }
                 map[idx] = DecodedLayerAssets(
                     albedo: albedo,
-                    waterMask: waterMask,
-                    water2Mask: water2Mask,
-                    shakeFlowMap: shakeFlowMap,
-                    rippleMask: rippleMask,
-                    swayMask: swayMask
+                    puppetMesh: parsedPuppet,
+                    waterMasks: waterMasks,
+                    shakeFlows: shakeFlows,
+                    opacityMask: opacityMask,
+                    swayMask: swayMask,
+                    waterFlowMap: waterFlowMap,
+                    rippleMask: rippleMask
                 )
             }
             return map
@@ -256,35 +297,57 @@ public final class MetalSceneEngine: WallpaperEngine {
         self.commandQueue = queue
         self.whitePlaceholderTexture = Self.makeWhitePlaceholderTexture(device: device)
         self.layerPipelines = pipelines.layerPipelines
+        self.puppetPipelines = pipelines.puppetPipelines
         self.particlePipelines = pipelines.particlePipelines
         self.document = bundle.document
         self.unsupportedFeatures = bundle.document.unsupportedFeatures
+
+        func uploadSlot(_ decoded: DecodedTexture?) -> PreparedTextureSlot? {
+            guard let decoded, let tex = decoded.makeMetalTexture(device: device) else { return nil }
+            return PreparedTextureSlot(texture: tex, uvScale: decoded.contentUVScale)
+        }
+
+        func uploadPuppetMesh(_ mesh: MDLMesh?, layer: SceneLayer) -> PreparedPuppetMesh? {
+            guard let mesh, !mesh.vertices.isEmpty, !mesh.indices.isEmpty else { return nil }
+            let halfW = max(layer.width * 0.5, 1.0)
+            let halfH = max(layer.height * 0.5, 1.0)
+            let gpuVerts = mesh.vertices.map { v in
+                PuppetMeshVertexGPU(
+                    position: SIMD2<Float>(v.position.x / halfW, v.position.y / halfH),
+                    uv: v.uv
+                )
+            }
+            guard let vb = device.makeBuffer(
+                bytes: gpuVerts,
+                length: gpuVerts.count * MemoryLayout<PuppetMeshVertexGPU>.stride,
+                options: .storageModeShared
+            ),
+            let ib = device.makeBuffer(
+                bytes: mesh.indices,
+                length: mesh.indices.count * MemoryLayout<UInt16>.stride,
+                options: .storageModeShared
+            ) else { return nil }
+            return PreparedPuppetMesh(vertexBuffer: vb, indexBuffer: ib, indexCount: mesh.indices.count)
+        }
 
         var nodes: [RenderNode] = []
         nodes.reserveCapacity(decodedMap.count + bundle.document.particles.count)
         for (idx, layer) in bundle.document.layers.enumerated() {
             if let assets = decodedMap[idx], let tex = assets.albedo.makeMetalTexture(device: device) {
-                let wMask = assets.waterMask?.makeMetalTexture(device: device)
-                let w2Mask = assets.water2Mask?.makeMetalTexture(device: device)
-                let sFlow = assets.shakeFlowMap?.makeMetalTexture(device: device)
-                let rMask = assets.rippleMask?.makeMetalTexture(device: device)
-                let sMask = assets.swayMask?.makeMetalTexture(device: device)
                 let frames = assets.albedo.spriteFrames
                 let totalDur = frames.reduce(Float(0)) { $0 + $1.duration }
                 nodes.append(.layer(
                     PreparedLayer(
                         layer: layer,
                         texture: tex,
+                        puppetMesh: uploadPuppetMesh(assets.puppetMesh, layer: layer),
                         albedoContentUVScale: assets.albedo.contentUVScale,
-                        waterMask: wMask,
-                        waterMaskUVScale: assets.waterMask?.contentUVScale ?? SIMD2<Float>(1, 1),
-                        water2Mask: w2Mask,
-                        water2MaskUVScale: assets.water2Mask?.contentUVScale ?? SIMD2<Float>(1, 1),
-                        shakeFlowMap: sFlow,
-                        shakeFlowUVScale: assets.shakeFlowMap?.contentUVScale ?? SIMD2<Float>(1, 1),
-                        rippleMask: rMask,
-                        rippleMaskUVScale: assets.rippleMask?.contentUVScale ?? SIMD2<Float>(1, 1),
-                        swayMask: sMask,
+                        waterMasks: assets.waterMasks.map(uploadSlot),
+                        shakeFlows: assets.shakeFlows.map(uploadSlot),
+                        opacityMask: uploadSlot(assets.opacityMask),
+                        swayMask: uploadSlot(assets.swayMask),
+                        waterFlowMap: uploadSlot(assets.waterFlowMap),
+                        rippleMask: uploadSlot(assets.rippleMask),
                         spriteFrames: frames,
                         totalSpriteDuration: totalDur
                     )
@@ -454,6 +517,7 @@ public final class MetalSceneEngine: WallpaperEngine {
 
         renderNodes.removeAll()
         layerPipelines.removeAll()
+        puppetPipelines.removeAll()
         particlePipelines.removeAll()
         whitePlaceholderTexture = nil
         document = nil
@@ -567,7 +631,13 @@ public final class MetalSceneEngine: WallpaperEngine {
             switch node {
             case .layer(let prepared):
                 let layer = prepared.layer
-                guard let pipeline = layerPipelines[layer.blendMode] else { continue }
+                let pipeline: MTLRenderPipelineState?
+                if prepared.puppetMesh != nil {
+                    pipeline = puppetPipelines[layer.blendMode]
+                } else {
+                    pipeline = layerPipelines[layer.blendMode]
+                }
+                guard let pipeline else { continue }
                 encoder.setRenderPipelineState(pipeline)
 
                 let centerNDC = SIMD2<Float>(
@@ -589,29 +659,40 @@ public final class MetalSceneEngine: WallpaperEngine {
                     1.0 / max(Float(prepared.texture.height), 1.0)
                 )
                 var uniforms = makeLayerUniforms(
-                    layer: layer,
+                    prepared: prepared,
                     centerNDC: centerNDC,
                     halfSizeNDC: halfSizeNDC,
                     parallaxOffset: pOffset,
                     uvOffset: uvRect.offset,
                     uvScale: uvRect.scale,
-                    waterMaskUVScale: prepared.waterMaskUVScale,
-                    water2MaskUVScale: prepared.water2MaskUVScale,
-                    shakeFlowUVScale: prepared.shakeFlowUVScale,
-                    rippleMaskUVScale: prepared.rippleMaskUVScale,
-                    hasShakeFlowMap: prepared.shakeFlowMap != nil,
                     texelSize: texelSize,
                     time: t
                 )
                 encoder.setVertexBytes(&uniforms, length: MemoryLayout<LayerUniforms>.stride, index: 0)
                 encoder.setFragmentBytes(&uniforms, length: MemoryLayout<LayerUniforms>.stride, index: 0)
                 encoder.setFragmentTexture(prepared.texture, index: 0)
-                encoder.setFragmentTexture(prepared.waterMask ?? whitePlaceholderTexture, index: 1)
-                encoder.setFragmentTexture(prepared.water2Mask ?? whitePlaceholderTexture, index: 2)
-                encoder.setFragmentTexture(prepared.shakeFlowMap ?? whitePlaceholderTexture, index: 3)
-                encoder.setFragmentTexture(prepared.swayMask ?? whitePlaceholderTexture, index: 4)
-                encoder.setFragmentTexture(prepared.rippleMask ?? whitePlaceholderTexture, index: 5)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                for i in 0..<5 {
+                    encoder.setFragmentTexture(prepared.waterMasks[i]?.texture ?? whitePlaceholderTexture, index: 1 + i)
+                }
+                for i in 0..<3 {
+                    encoder.setFragmentTexture(prepared.shakeFlows[i]?.texture ?? whitePlaceholderTexture, index: 6 + i)
+                }
+                encoder.setFragmentTexture(prepared.opacityMask?.texture ?? whitePlaceholderTexture, index: 9)
+                encoder.setFragmentTexture(prepared.swayMask?.texture ?? whitePlaceholderTexture, index: 10)
+                encoder.setFragmentTexture(prepared.waterFlowMap?.texture ?? whitePlaceholderTexture, index: 11)
+                encoder.setFragmentTexture(prepared.rippleMask?.texture ?? whitePlaceholderTexture, index: 12)
+                if let puppet = prepared.puppetMesh {
+                    encoder.setVertexBuffer(puppet.vertexBuffer, offset: 0, index: 1)
+                    encoder.drawIndexedPrimitives(
+                        type: .triangle,
+                        indexCount: puppet.indexCount,
+                        indexType: .uint16,
+                        indexBuffer: puppet.indexBuffer,
+                        indexBufferOffset: 0
+                    )
+                } else {
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                }
 
             case .particles(let preparedEmitter):
                 let emitter = preparedEmitter.emitter
@@ -626,18 +707,21 @@ public final class MetalSceneEngine: WallpaperEngine {
                     lifetime: emitter.lifetime,
                     minSize: emitter.minSize,
                     maxSize: emitter.maxSize,
-                    spawnRadius: emitter.spawnRadius,
                     angularVelMax: emitter.angularVelocityMax,
                     driftAmplitude: emitter.driftAmplitude,
                     fadeInFrac: emitter.fadeInFraction,
                     fadeOutFrac: emitter.fadeOutFraction,
                     hasTexture: preparedEmitter.texture != nil ? 1.0 : 0.0,
                     isEmitterMode: isEmitterMode ? 1.0 : 0.0,
+                    emitterRotation: emitter.rotationRadians,
                     padding0: 0,
                     originOrtho: SIMD2<Float>(emitter.originX ?? 0, emitter.originY ?? 0),
+                    spawnExtent: SIMD2<Float>(emitter.spawnExtentX, emitter.spawnExtentY),
+                    emitterScale: SIMD2<Float>(emitter.scaleX, emitter.scaleY),
                     orthoSize: SIMD2<Float>(orthoW, orthoH),
                     velocityMin: SIMD2<Float>(emitter.velocityMinX, emitter.velocityMinY),
                     velocityMax: SIMD2<Float>(emitter.velocityMaxX, emitter.velocityMaxY),
+                    gravity: SIMD2<Float>(emitter.gravityX, emitter.gravityY),
                     parallaxOffset: pOffset,
                     aspectScale: aspectScale,
                     texContentUVScale: preparedEmitter.contentUVScale,
@@ -684,47 +768,40 @@ public final class MetalSceneEngine: WallpaperEngine {
     }
 
     private func makeLayerUniforms(
-        layer: SceneLayer,
+        prepared: PreparedLayer,
         centerNDC: SIMD2<Float>,
         halfSizeNDC: SIMD2<Float>,
         parallaxOffset: SIMD2<Float>,
         uvOffset: SIMD2<Float>,
         uvScale: SIMD2<Float>,
-        waterMaskUVScale: SIMD2<Float>,
-        water2MaskUVScale: SIMD2<Float>,
-        shakeFlowUVScale: SIMD2<Float>,
-        rippleMaskUVScale: SIMD2<Float>,
-        hasShakeFlowMap: Bool,
         texelSize: SIMD2<Float>,
         time: Float
     ) -> LayerUniforms {
+        let layer = prepared.layer
+        var waterSlots = Array(repeating: WaterWaveSlot(), count: 5)
+        var shakeSlots = Array(repeating: FlowShakeSlot(), count: 3)
+
         var u = LayerUniforms(
             centerNDC: centerNDC,
             halfSizeNDC: halfSizeNDC,
             parallaxOffset: parallaxOffset,
             uvOffset: uvOffset,
             uvScale: uvScale,
-            waterMaskUVScale: waterMaskUVScale,
-            water2MaskUVScale: water2MaskUVScale,
-            shakeFlowUVScale: shakeFlowUVScale,
-            rippleMaskUVScale: rippleMaskUVScale,
+            opacityMaskUVScale: prepared.opacityMask?.uvScale ?? SIMD2<Float>(1, 1),
+            swayMaskUVScale: prepared.swayMask?.uvScale ?? SIMD2<Float>(1, 1),
+            waterFlowUVScale: prepared.waterFlowMap?.uvScale ?? SIMD2<Float>(1, 1),
+            rippleMaskUVScale: prepared.rippleMask?.uvScale ?? SIMD2<Float>(1, 1),
             rotation: layer.rotationRadians,
             alpha: layer.alpha,
             time: time,
-            waterSpeed: 0,
-            waterAmp: 0,
-            waterFreq: 0,
-            waterDir: 0,
-            water2Speed: 0,
-            water2Amp: 0,
-            water2Freq: 0,
-            water2Dir: 0,
+            opacityAlpha: 1.0,
+            hasOpacityMask: prepared.opacityMask != nil ? 1.0 : 0.0,
+            waterFlowSpeed: 0,
+            waterFlowStrength: 0,
+            hasWaterFlow: prepared.waterFlowMap != nil ? 1.0 : 0.0,
             rippleSpeed: 0,
             rippleStrength: 0,
             rippleScale: 1,
-            shakeSpeed: 0,
-            shakeStrength: 0,
-            hasShakeFlowMap: hasShakeFlowMap ? 1.0 : 0.0,
             swaySpeed: 0,
             swayAmp: 0,
             swayFreq: 0,
@@ -747,32 +824,43 @@ public final class MetalSceneEngine: WallpaperEngine {
             tintColor: SIMD4<Float>(1, 1, 1, 0),
             vignetteStrength: 0,
             padding1: 0,
-            padding2: .zero
+            padding2: .zero,
+            water: (WaterWaveSlot(), WaterWaveSlot(), WaterWaveSlot(), WaterWaveSlot(), WaterWaveSlot()),
+            shake: (FlowShakeSlot(), FlowShakeSlot(), FlowShakeSlot())
         )
 
         var waterIdx = 0
+        var shakeIdx = 0
         for effect in layer.effects {
             switch effect {
             case let .waterWaves(speed, amplitude, frequency, direction, _):
-                if waterIdx == 0 {
-                    u.waterSpeed = speed
-                    u.waterAmp = amplitude
-                    u.waterFreq = frequency
-                    u.waterDir = direction
-                } else if waterIdx == 1 {
-                    u.water2Speed = speed
-                    u.water2Amp = amplitude
-                    u.water2Freq = frequency
-                    u.water2Dir = direction
+                if waterIdx < 5 {
+                    waterSlots[waterIdx] = WaterWaveSlot(
+                        params: SIMD4<Float>(speed, amplitude, frequency, direction),
+                        maskUVScale: prepared.waterMasks[waterIdx]?.uvScale ?? SIMD2<Float>(1, 1),
+                        padding: .zero
+                    )
+                    waterIdx += 1
                 }
-                waterIdx += 1
+            case let .waterFlow(speed, strength, _):
+                u.waterFlowSpeed = speed
+                u.waterFlowStrength = strength
             case let .waterRipple(speed, strength, scale, _):
                 u.rippleSpeed = speed
                 u.rippleStrength = strength
                 u.rippleScale = scale
-            case let .flowShake(speed, strength, _):
-                u.shakeSpeed = speed
-                u.shakeStrength = strength
+            case let .flowShake(speed, strength, boundsMin, boundsMax, directionMode, _):
+                if shakeIdx < 3 {
+                    shakeSlots[shakeIdx] = FlowShakeSlot(
+                        params: SIMD4<Float>(speed, strength, boundsMin, boundsMax),
+                        flowUVScale: prepared.shakeFlows[shakeIdx]?.uvScale ?? SIMD2<Float>(1, 1),
+                        directionMode: Float(directionMode),
+                        active: prepared.shakeFlows[shakeIdx] != nil ? 1.0 : 0.0
+                    )
+                    shakeIdx += 1
+                }
+            case let .opacityMask(alpha, _):
+                u.opacityAlpha = alpha
             case let .foliageSway(speed, amplitude, frequency, _):
                 u.swaySpeed = speed
                 u.swayAmp = amplitude
@@ -805,6 +893,9 @@ public final class MetalSceneEngine: WallpaperEngine {
                 u.vignetteStrength = strength
             }
         }
+
+        u.water = (waterSlots[0], waterSlots[1], waterSlots[2], waterSlots[3], waterSlots[4])
+        u.shake = (shakeSlots[0], shakeSlots[1], shakeSlots[2])
         return u
     }
 
@@ -872,6 +963,22 @@ public final class MetalSceneEngine: WallpaperEngine {
         }
     }
 
+    private nonisolated static func decodePuppetMesh(
+        for source: SceneTextureSource,
+        bundle: LoadedSceneBundle
+    ) -> MDLMesh? {
+        switch source {
+        case .pkgPath(let path):
+            guard let data = bundle.archive?.data(forPath: path) else { return nil }
+            return try? MDLParser.parse(data: data)
+        case .filePath(let path):
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+            return try? MDLParser.parse(data: data)
+        case .procedural:
+            return nil
+        }
+    }
+
     private nonisolated static func compilePipelines(device deviceBox: SendableDevice) async throws -> SendablePipelines {
         try await Task.detached(priority: .utility) { () -> SendablePipelines in
             let dev = deviceBox.device
@@ -883,6 +990,7 @@ public final class MetalSceneEngine: WallpaperEngine {
             }
 
             guard let layerV = library.makeFunction(name: "sceneLayerVertex"),
+                  let puppetV = library.makeFunction(name: "scenePuppetVertex"),
                   let layerF = library.makeFunction(name: "sceneLayerFragment"),
                   let partV = library.makeFunction(name: "sceneParticleVertex"),
                   let partF = library.makeFunction(name: "sceneParticleFragment") else {
@@ -890,6 +998,7 @@ public final class MetalSceneEngine: WallpaperEngine {
             }
 
             var layerMap: [SceneBlendMode: MTLRenderPipelineState] = [:]
+            var puppetMap: [SceneBlendMode: MTLRenderPipelineState] = [:]
             var particleMap: [SceneBlendMode: MTLRenderPipelineState] = [:]
 
             for mode in SceneBlendMode.allCases {
@@ -899,6 +1008,12 @@ public final class MetalSceneEngine: WallpaperEngine {
                 Self.configureBlending(layerDesc.colorAttachments[0], mode: mode)
                 layerMap[mode] = try dev.makeRenderPipelineState(descriptor: layerDesc)
 
+                let puppetDesc = MTLRenderPipelineDescriptor()
+                puppetDesc.vertexFunction = puppetV
+                puppetDesc.fragmentFunction = layerF
+                Self.configureBlending(puppetDesc.colorAttachments[0], mode: mode)
+                puppetMap[mode] = try dev.makeRenderPipelineState(descriptor: puppetDesc)
+
                 let partDesc = MTLRenderPipelineDescriptor()
                 partDesc.vertexFunction = partV
                 partDesc.fragmentFunction = partF
@@ -906,7 +1021,7 @@ public final class MetalSceneEngine: WallpaperEngine {
                 particleMap[mode] = try dev.makeRenderPipelineState(descriptor: partDesc)
             }
 
-            return SendablePipelines(layerPipelines: layerMap, particlePipelines: particleMap)
+            return SendablePipelines(layerPipelines: layerMap, puppetPipelines: puppetMap, particlePipelines: particleMap)
         }.value
     }
 
