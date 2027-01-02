@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import Metal
 import QuartzCore
+import simd
 
 /// Native Apple-Silicon Metal 2.5D Scene Wallpaper Engine.
 ///
@@ -129,9 +130,18 @@ public final class MetalSceneEngine: WallpaperEngine {
     private struct PuppetMeshVertexGPU {
         var position: SIMD2<Float>
         var uv: SIMD2<Float>
+        var boneIndices: SIMD4<UInt32>
+        var boneWeights: SIMD4<Float>
+    }
+
+    private struct PuppetSkinUniforms {
+        var invHalfLayerSize: SIMD2<Float>
+        var boneCount: UInt32
+        var padding: UInt32
     }
 
     private struct PreparedPuppetMesh {
+        let mesh: MDLMesh
         let vertexBuffer: MTLBuffer
         let indexBuffer: MTLBuffer
         let indexCount: Int
@@ -309,12 +319,12 @@ public final class MetalSceneEngine: WallpaperEngine {
 
         func uploadPuppetMesh(_ mesh: MDLMesh?, layer: SceneLayer) -> PreparedPuppetMesh? {
             guard let mesh, !mesh.vertices.isEmpty, !mesh.indices.isEmpty else { return nil }
-            let halfW = max(layer.width * 0.5, 1.0)
-            let halfH = max(layer.height * 0.5, 1.0)
             let gpuVerts = mesh.vertices.map { v in
                 PuppetMeshVertexGPU(
-                    position: SIMD2<Float>(v.position.x / halfW, v.position.y / halfH),
-                    uv: v.uv
+                    position: v.position,
+                    uv: v.uv,
+                    boneIndices: v.boneIndices,
+                    boneWeights: v.boneWeights
                 )
             }
             guard let vb = device.makeBuffer(
@@ -327,7 +337,7 @@ public final class MetalSceneEngine: WallpaperEngine {
                 length: mesh.indices.count * MemoryLayout<UInt16>.stride,
                 options: .storageModeShared
             ) else { return nil }
-            return PreparedPuppetMesh(vertexBuffer: vb, indexBuffer: ib, indexCount: mesh.indices.count)
+            return PreparedPuppetMesh(mesh: mesh, vertexBuffer: vb, indexBuffer: ib, indexCount: mesh.indices.count)
         }
 
         var nodes: [RenderNode] = []
@@ -623,7 +633,7 @@ public final class MetalSceneEngine: WallpaperEngine {
         }
 
         let parallaxBase: SIMD2<Float> = (cam.parallaxEnabled && enableMouseTracking)
-            ? smoothedCursorNDC * (cam.parallaxAmount * 0.14)
+            ? smoothedCursorNDC * (min(cam.parallaxAmount, 0.45) * 0.08)
             : .zero
 
         // Draw all layers and textured particle emitters interleaved in exact zOrder back-to-front.
@@ -648,10 +658,19 @@ public final class MetalSceneEngine: WallpaperEngine {
                     (layer.width * layer.scaleX) / orthoW,
                     (layer.height * layer.scaleY) / orthoH
                 ) * aspectScale
-                let pOffset = SIMD2<Float>(
-                    parallaxBase.x * layer.parallaxDepthX + shake.x * max(0.25, layer.parallaxDepthX),
-                    parallaxBase.y * layer.parallaxDepthY + shake.y * max(0.25, layer.parallaxDepthY)
+                var rawParallax = SIMD2<Float>(
+                    parallaxBase.x * layer.parallaxDepthX + shake.x * max(0.25, abs(layer.parallaxDepthX)),
+                    parallaxBase.y * layer.parallaxDepthY + shake.y * max(0.25, abs(layer.parallaxDepthY))
                 ) * aspectScale
+
+                // Prevent full-screen overscan layers from pulling their edges inside the viewport during parallax.
+                if layer.width >= orthoW * 0.95 && layer.height >= orthoH * 0.95 {
+                    let maxShiftX = max(0.0, (halfSizeNDC.x - 1.0) * 0.9)
+                    let maxShiftY = max(0.0, (halfSizeNDC.y - 1.0) * 0.9)
+                    rawParallax.x = min(max(rawParallax.x, -maxShiftX), maxShiftX)
+                    rawParallax.y = min(max(rawParallax.y, -maxShiftY), maxShiftY)
+                }
+                let pOffset = rawParallax
 
                 let uvRect = spriteUVRect(for: prepared, elapsed: Float(elapsedTime))
                 let texelSize = SIMD2<Float>(
@@ -682,7 +701,27 @@ public final class MetalSceneEngine: WallpaperEngine {
                 encoder.setFragmentTexture(prepared.waterFlowMap?.texture ?? whitePlaceholderTexture, index: 11)
                 encoder.setFragmentTexture(prepared.rippleMask?.texture ?? whitePlaceholderTexture, index: 12)
                 if let puppet = prepared.puppetMesh {
+                    let skinMats = puppet.mesh.evaluateSkinMatrices(
+                        elapsedTime: Float(elapsedTime),
+                        layers: layer.puppetAnimations
+                    )
+                    var skinInfo = PuppetSkinUniforms(
+                        invHalfLayerSize: SIMD2<Float>(2.0 / max(layer.width, 1.0), 2.0 / max(layer.height, 1.0)),
+                        boneCount: UInt32(skinMats.count),
+                        padding: 0
+                    )
+                    var fallbackMat = matrix_identity_float4x4
                     encoder.setVertexBuffer(puppet.vertexBuffer, offset: 0, index: 1)
+                    encoder.setVertexBytes(&skinInfo, length: MemoryLayout<PuppetSkinUniforms>.stride, index: 2)
+                    if !skinMats.isEmpty {
+                        skinMats.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress {
+                                encoder.setVertexBytes(base, length: raw.count, index: 3)
+                            }
+                        }
+                    } else {
+                        encoder.setVertexBytes(&fallbackMat, length: MemoryLayout<simd_float4x4>.stride, index: 3)
+                    }
                     encoder.drawIndexedPrimitives(
                         type: .triangle,
                         indexCount: puppet.indexCount,

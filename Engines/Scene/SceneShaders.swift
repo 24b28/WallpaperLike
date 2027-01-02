@@ -82,8 +82,16 @@ public enum SceneShaders {
     };
 
     struct PuppetMeshVertexIn {
-        float2 position; // Normalized local [-1, 1] relative to layer half-size
-        float2 uv;       // Texture atlas UV [0, 1]
+        float2 position;     // Bind-pose ortho local position
+        float2 uv;           // Texture atlas UV [0, 1]
+        uint4 boneIndices;
+        float4 boneWeights;
+    };
+
+    struct PuppetSkinUniforms {
+        float2 invHalfLayerSize; // (2 / layer.width, 2 / layer.height)
+        uint boneCount;
+        uint padding;
     };
 
     // Two-triangle quad generated from vertex_id [0..5] (zero vertex buffer needed).
@@ -120,14 +128,30 @@ public enum SceneShaders {
         return out;
     }
 
-    // Indexed 2D triangle mesh vertex shader for Wallpaper Engine `.mdl` Puppet Warp layers.
+    // GPU-skinned 2D triangle mesh vertex shader for Wallpaper Engine `.mdl` Puppet Warp layers.
     vertex LayerVertexOut scenePuppetVertex(
         uint vid [[vertex_id]],
         constant LayerUniforms& u [[buffer(0)]],
-        const device PuppetMeshVertexIn* vertices [[buffer(1)]]
+        const device PuppetMeshVertexIn* vertices [[buffer(1)]],
+        constant PuppetSkinUniforms& skinInfo [[buffer(2)]],
+        const device float4x4* boneMatrices [[buffer(3)]]
     ) {
         PuppetMeshVertexIn v = vertices[vid];
-        float2 local = v.position * u.halfSizeNDC;
+        float2 posOrtho = v.position;
+
+        if (skinInfo.boneCount > 0) {
+            float4 p = float4(v.position, 0.0f, 1.0f);
+            float4 skinned = float4(0.0f);
+            uint maxB = skinInfo.boneCount - 1;
+            if (v.boneWeights.x > 0.0f) { skinned += (boneMatrices[min(v.boneIndices.x, maxB)] * p) * v.boneWeights.x; }
+            if (v.boneWeights.y > 0.0f) { skinned += (boneMatrices[min(v.boneIndices.y, maxB)] * p) * v.boneWeights.y; }
+            if (v.boneWeights.z > 0.0f) { skinned += (boneMatrices[min(v.boneIndices.z, maxB)] * p) * v.boneWeights.z; }
+            if (v.boneWeights.w > 0.0f) { skinned += (boneMatrices[min(v.boneIndices.w, maxB)] * p) * v.boneWeights.w; }
+            posOrtho = skinned.xy;
+        }
+
+        float2 normPos = posOrtho * skinInfo.invHalfLayerSize;
+        float2 local = normPos * u.halfSizeNDC;
         float c = cos(u.rotation);
         float s = sin(u.rotation);
         float2 rotated = float2(local.x * c - local.y * s, local.x * s + local.y * c);
@@ -135,7 +159,7 @@ public enum SceneShaders {
         LayerVertexOut out;
         out.position = float4(u.centerNDC + rotated + u.parallaxOffset, 0.0f, 1.0f);
         out.uv = v.uv;
-        out.maskUV = float2(v.position.x * 0.5f + 0.5f, 0.5f - v.position.y * 0.5f);
+        out.maskUV = float2(normPos.x * 0.5f + 0.5f, 0.5f - normPos.y * 0.5f);
         return out;
     }
 
@@ -177,11 +201,12 @@ public enum SceneShaders {
         return sin(dist) * perp * w.params.y * mask;
     }
 
-    inline float2 applyFlowShake(float2 baseUV, float t, FlowShakeSlot sh, texture2d<half> flowTex, sampler s) {
+    inline float2 applyFlowShake(float2 sampleUV, float t, FlowShakeSlot sh, texture2d<half> flowTex, sampler s) {
         if (sh.active <= 0.5f || sh.params.y <= 1e-5f) { return float2(0.0f); }
-        float2 flowRG = float2(flowTex.sample(s, baseUV * sh.flowUVScale).rg);
+        float2 flowRG = float2(flowTex.sample(s, clamp(sampleUV, 0.0f, 1.0f) * sh.flowUVScale).rg);
         float2 flowMask = (flowRG - float2(0.498f, 0.498f)) * 2.0f;
-        float raw = sin(sh.params.x * t) * 0.5f + 0.5f;
+        // Exact shake.frag timing: sin(speed * t) * 0.498 + 0.5 clamped to [boundsMin, boundsMax]
+        float raw = sin(sh.params.x * t) * 0.498f + 0.5f;
         float bMin = sh.params.z;
         float bMax = max(sh.params.w, bMin + 1e-4f);
         float offset = clamp((raw - bMin) / (bMax - bMin), 0.0f, 1.0f);
@@ -231,9 +256,10 @@ public enum SceneShaders {
         uv += applyWaterWave(baseUV, t, u.water[4], waterMask4, clampSampler);
 
         // Up to 3 simultaneous directional RG flow-map shake/breathing/blinking effects
-        uv += applyFlowShake(baseUV, t, u.shake[0], shakeFlow0, clampSampler);
-        uv += applyFlowShake(baseUV, t, u.shake[1], shakeFlow1, clampSampler);
-        uv += applyFlowShake(baseUV, t, u.shake[2], shakeFlow2, clampSampler);
+        // Sampled in atlas UV (`in.uv`) so Puppet Warp eyelids & body parts align with their painted flow maps.
+        uv += applyFlowShake(in.uv, t, u.shake[0], shakeFlow0, clampSampler);
+        uv += applyFlowShake(in.uv, t, u.shake[1], shakeFlow1, clampSampler);
+        uv += applyFlowShake(in.uv, t, u.shake[2], shakeFlow2, clampSampler);
 
         // Subtle dual-octave waterripple refraction (effects/waterripple)
         if (u.rippleStrength > 1e-5f) {

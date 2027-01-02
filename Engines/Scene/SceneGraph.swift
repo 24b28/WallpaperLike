@@ -94,12 +94,28 @@ public struct SceneAudioTrack: Codable, Equatable, Sendable {
     }
 }
 
+/// Single active Puppet Warp animation layer reference from `scene.json` (`animationlayers`).
+public struct ScenePuppetAnimationLayer: Codable, Equatable, Sendable {
+    public var animationID: Int
+    public var rate: Float
+    public var blend: Float
+    public var additive: Bool
+
+    public init(animationID: Int, rate: Float = 1.0, blend: Float = 1.0, additive: Bool = true) {
+        self.animationID = animationID
+        self.rate = rate
+        self.blend = blend
+        self.additive = additive
+    }
+}
+
 /// Single textured quad or Puppet Warp `.mdl` mesh layer in the scene graph.
 public struct SceneLayer: Codable, Equatable, Sendable {
     public var name: String
     public var texture: SceneTextureSource
-    /// Optional `.mdl` Puppet Warp mesh source (assembles detached atlas parts).
+    /// Optional `.mdl` Puppet Warp mesh source (assembles detached atlas parts + skeleton).
     public var puppetMesh: SceneTextureSource?
+    public var puppetAnimations: [ScenePuppetAnimationLayer]
     /// Center position in orthographic scene coordinates (`[0, orthoWidth] x [0, orthoHeight]`).
     public var originX: Float
     public var originY: Float
@@ -120,6 +136,7 @@ public struct SceneLayer: Codable, Equatable, Sendable {
         name: String,
         texture: SceneTextureSource,
         puppetMesh: SceneTextureSource? = nil,
+        puppetAnimations: [ScenePuppetAnimationLayer] = [],
         originX: Float,
         originY: Float,
         width: Float,
@@ -138,6 +155,7 @@ public struct SceneLayer: Codable, Equatable, Sendable {
         self.name = name
         self.texture = texture
         self.puppetMesh = puppetMesh
+        self.puppetAnimations = puppetAnimations
         self.originX = originX
         self.originY = originY
         self.width = width
@@ -532,9 +550,22 @@ public enum SceneLoader {
                 continue
             }
 
-            // Detect Puppet Warp skeletal meshes (flag in diagnostics)
-            if obj["animationlayers"] != nil || obj["boneconstraints"] != nil {
-                unsupportedSet.insert("Puppet Warp")
+            // Parse Puppet Warp animation layers (`animationlayers`)
+            var puppetAnims: [ScenePuppetAnimationLayer] = []
+            if let rawAnimLayers = obj["animationlayers"] as? [[String: Any]] {
+                for al in rawAnimLayers {
+                    if let vis = boolValue(al["visible"]), !vis { continue }
+                    if let animID = intValue(al["animation"]) {
+                        puppetAnims.append(
+                            ScenePuppetAnimationLayer(
+                                animationID: animID,
+                                rate: floatValue(al["rate"]) ?? 1.0,
+                                blend: floatValue(al["blend"]) ?? 1.0,
+                                additive: boolValue(al["additive"]) ?? true
+                            )
+                        )
+                    }
+                }
             }
 
             // Resolve parent hierarchy transform inheritance
@@ -579,14 +610,15 @@ public enum SceneLoader {
             unsupportedSet.formUnion(skippedEffects)
             let blendMode = resolveBlendMode(modelPath: imageRef, archive: archive)
 
-            let finalParallaxX = depthParallaxSens.map { max(-0.5, min($0 * 0.45, 2.5)) } ?? resolved.parallaxX
-            let finalParallaxY = depthParallaxSens.map { max(-0.5, min($0 * 0.35, 2.0)) } ?? resolved.parallaxY
+            let finalParallaxX = depthParallaxSens.map { max(-0.25, min($0 * 0.14, 0.85)) } ?? resolved.parallaxX
+            let finalParallaxY = depthParallaxSens.map { max(-0.20, min($0 * 0.10, 0.65)) } ?? resolved.parallaxY
 
             layers.append(
                 SceneLayer(
                     name: name,
                     texture: textureSource,
                     puppetMesh: puppetMeshSource,
+                    puppetAnimations: puppetAnims,
                     originX: resolved.originX,
                     originY: resolved.originY,
                     width: size.count >= 1 ? size[0] : orthoW,
