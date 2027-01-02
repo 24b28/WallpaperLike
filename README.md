@@ -1,6 +1,6 @@
 # WallpaperLike
 
-A native, ultra-low-overhead live wallpaper engine for macOS (Sonoma 14.0+), built in Swift for Apple Silicon with minimal `WindowServer` compositing overhead and long uptime.
+A super buggy live wallpaper engine for macOS (Sonoma 14.0+), built in Swift for Apple Silicon with minimal `WindowServer` compositing overhead and long uptime.
 
 ## Features
 
